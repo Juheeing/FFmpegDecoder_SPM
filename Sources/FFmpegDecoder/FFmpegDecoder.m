@@ -1,5 +1,6 @@
 #import "FFmpegDecoder.h"
-#define FFMPEG_DECODER_VERSION @"1.0.6"
+#include <sys/time.h>
+#define FFMPEG_DECODER_VERSION @"1.0.8"
 
 static __weak FFmpegDecoder *gCurrentDecoder = nil;
 
@@ -23,16 +24,31 @@ static __weak FFmpegDecoder *gCurrentDecoder = nil;
     BOOL hasPendingSeek, hasEverSeeked;         // seek 직후 첫 프레임에서 보정할 플래그
     double pendingSeekSeconds;   // 사용자가 요청한 seek 시간
     BOOL needLog, needInterrupt;
-    NSCondition *pauseCondition;
+    NSString *logFilePath;
+    NSCondition *pauseCondition;  // stopDecoding 등 기존 호환용
+    NSMutableArray *packetQueue;  // read/decode thread 간 패킷 공유 큐
+    NSCondition *queueCondition;  // 큐 + pause/resume 동기화
+    dispatch_queue_t mReadQueue;
     int64_t lastRescaledPTS;      // 이전 프레임 pts (rescaled)
     int64_t ptsOffset;           // 누적 offset
     int currentState;
+    BOOL videoFirstPacketLogged;
+    BOOL videoFirstValidPTSLogged;
+    BOOL audioFirstPacketLogged;
+    BOOL engineInitialized;
+    double decodingStartWallTime;
+    double decodingStartPTS;
+    BOOL firstAudioFrameSeen;
+    BOOL eofReached;
+    BOOL usePacketQueue;
 }
 
 - (id) init {
     if (self = [super init]) {
         mDecodingQueue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
         pauseCondition = [[NSCondition alloc] init];
+        queueCondition = [[NSCondition alloc] init];
+        mReadQueue = dispatch_queue_create("com.ffmpeg.readqueue", DISPATCH_QUEUE_SERIAL);
         decodingStopped = NO;
         isPaused = NO;
         isPlaying = YES;
@@ -43,6 +59,14 @@ static __weak FFmpegDecoder *gCurrentDecoder = nil;
         hasEverSeeked = NO;
         pendingSeekSeconds = 0;
         needLog = NO;
+        videoFirstPacketLogged = NO;
+        videoFirstValidPTSLogged = NO;
+        audioFirstPacketLogged = NO;
+        engineInitialized = NO;
+        firstAudioFrameSeen = NO;
+        eofReached = NO;
+        decodingStartWallTime = 0;
+        decodingStartPTS = 0;
     }
     return self;
 }
@@ -65,6 +89,8 @@ static __weak FFmpegDecoder *gCurrentDecoder = nil;
     if (dst_data) { av_freep(&dst_data[0]); dst_data[0] = NULL; }
     if ([self.engine isRunning]) { [self.engine stop]; }
     if ([self.player isPlaying]) { [self.player stop]; }
+    engineInitialized = NO;
+    firstAudioFrameSeen = NO;
 }
 
 static int ffmpeg_interrupt_cb(void *ctx) {
@@ -81,57 +107,73 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
     
     NSString *logMessage = [NSString stringWithUTF8String:log_buf];
 
-    NSLog(@"%@", logMessage);
     FFmpegDecoder *decoder = gCurrentDecoder;
     if (decoder) [decoder logToFile:logMessage];
+    else NSLog(@"%@", logMessage);
 }
 
 - (void)logToFile:(NSString *)text {
-    
+
     NSLog(@"%@", text);
-    
-    if (self->needLog) {
-        
-        NSDate *now = [NSDate date];
-        
-        // 파일 이름용 날짜 포맷터
-        NSDateFormatter *fileFormatter = [[NSDateFormatter alloc] init];
-        [fileFormatter setDateFormat:@"yyyy-MM-dd_HH"];
-        NSString *fileName = [[fileFormatter stringFromDate:now] stringByAppendingString:@".txt"];
-        
-        // 파일 경로 설정
-        NSFileManager *fileManager = [NSFileManager defaultManager];
-        NSURL *documentsURL = [[fileManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
-        NSURL *fileURL = [documentsURL URLByAppendingPathComponent:fileName];
-        
-        // 로그에 타임스탬프 추가
+
+    if (self->needLog && logFilePath) {
         NSDateFormatter *timestampFormatter = [[NSDateFormatter alloc] init];
         [timestampFormatter setDateFormat:@"HH:mm:ss"];
-        NSString *timestamp = [timestampFormatter stringFromDate:now];
-        
+        NSString *timestamp = [timestampFormatter stringFromDate:[NSDate date]];
+
         NSString *logText = [NSString stringWithFormat:@"[%@] %@\n", timestamp, text];
         NSData *logData = [logText dataUsingEncoding:NSUTF8StringEncoding];
-        
-        // 파일이 존재하면 append, 아니면 새로 생성
-        if ([fileManager fileExistsAtPath:[fileURL path]]) {
-            NSFileHandle *fileHandle = [NSFileHandle fileHandleForWritingAtPath:[fileURL path]];
+
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        if ([fileManager fileExistsAtPath:logFilePath]) {
+            NSFileHandle *fileHandle = [NSFileHandle fileHandleForWritingAtPath:logFilePath];
             if (fileHandle) {
                 [fileHandle seekToEndOfFile];
                 [fileHandle writeData:logData];
                 [fileHandle closeFile];
             }
         } else {
-            [logData writeToURL:fileURL atomically:YES];
+            [logData writeToURL:[NSURL fileURLWithPath:logFilePath] atomically:YES];
         }
     }
 }
 
+- (void)setupLogFilePath {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSURL *documentsURL = [[fileManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    [formatter setDateFormat:@"yyyy-MM-dd_HH-mm-ss"];
+    NSString *baseName = [formatter stringFromDate:[NSDate date]];
+
+    NSString *candidate = [baseName stringByAppendingString:@".txt"];
+    NSURL *fileURL = [documentsURL URLByAppendingPathComponent:candidate];
+    int suffix = 2;
+    while ([fileManager fileExistsAtPath:[fileURL path]]) {
+        candidate = [NSString stringWithFormat:@"%@ (%d).txt", baseName, suffix++];
+        fileURL = [documentsURL URLByAppendingPathComponent:candidate];
+    }
+    logFilePath = [fileURL path];
+}
+
 - (void)startStreaming:(NSString *)url withOptions:(NSDictionary<NSString *, NSString *> *)options
                needLog:(BOOL)needLog needInterrupt:(BOOL)needInterrupt {
+    [self startStreaming:url withOptions:options needLog:needLog needInterrupt:needInterrupt usePacketQueue:NO];
+}
+
+- (void)startStreaming:(NSString *)url withOptions:(NSDictionary<NSString *, NSString *> *)options
+               needLog:(BOOL)needLog needInterrupt:(BOOL)needInterrupt
+        usePacketQueue:(BOOL)usePacketQueue {
     gCurrentDecoder = self;
     self->decodingStopped = NO;
+    self->eofReached = NO;
+    self->usePacketQueue = usePacketQueue;
     self->needLog = needLog;
     self->needInterrupt = needInterrupt;
+    if (needLog) [self setupLogFilePath];
+    self->videoFirstPacketLogged = NO;
+    self->videoFirstValidPTSLogged = NO;
+    self->audioFirstPacketLogged = NO;
     dispatch_async(mDecodingQueue, ^{
         [self openFile:url withOptions:options];
     });
@@ -140,10 +182,10 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
 - (void)stopDecoding {
     [self logToFile:@"FFmpeg## stopDecoding"];
     if (currentState != 0) { [self sendCurrentState:0]; }
-    [self->pauseCondition lock];
+    [self->queueCondition lock];
     self->decodingStopped = YES;
-    [self->pauseCondition signal];
-    [self->pauseCondition unlock];
+    [self->queueCondition broadcast];
+    [self->queueCondition unlock];
 }
 
 - (BOOL)isPlaying {
@@ -151,31 +193,25 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
 }
 
 - (void)pause {
-    dispatch_async(mDecodingQueue, ^{
-        [self->pauseCondition lock];
-        self->isPaused = YES;
-        [self->pauseCondition unlock];
-    });
+    [self->queueCondition lock];
+    self->isPaused = YES;
+    [self->queueCondition unlock];
 }
 
 - (void)resume {
-    dispatch_async(mDecodingQueue, ^{
-        [self->pauseCondition lock];
-        self->isPaused = NO;
-        [self->pauseCondition signal];
-        [self->pauseCondition unlock];
-    });
+    [self->queueCondition lock];
+    self->isPaused = NO;
+    [self->queueCondition signal];
+    [self->queueCondition unlock];
 }
 
 - (void)seek:(double)seconds {
-    dispatch_async(mDecodingQueue, ^{
-        [self logToFile:@"FFmpeg## isSeeking"];
-        [self->pauseCondition lock];
-        self->seekTarget = seconds;
-        self->isSeeking = YES;
-        [self->pauseCondition signal];
-        [self->pauseCondition unlock];
-    });
+    [self logToFile:@"FFmpeg## isSeeking"];
+    [self->queueCondition lock];
+    self->seekTarget = seconds;
+    self->isSeeking = YES;
+    [self->queueCondition signal];
+    [self->queueCondition unlock];
 }
 
 - (void)sendCurrentState:(PlayerState)state {
@@ -308,50 +344,288 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
 }
 
 //파일로부터 인코딩 된 비디오, 오디오 데이터를 읽어서 packet에 저장하는 함수
-- (void) decoding {
-    
+// Read thread: 네트워크에서 패킷을 읽어 큐에 쌓음. Decode thread와 분리되어 pause 중에도 계속 실행.
+- (void)readThread {
+    while (!self->decodingStopped) {
+        AVPacket *pkt = av_packet_alloc();
+        int ret = av_read_frame(self->pFormatContext, pkt);
+
+        if (ret < 0) {
+            av_packet_free(&pkt);
+            if (ret == AVERROR_EOF) {
+                [self logToFile:@"FFmpeg## readThread EOF"];
+                // 즉시 종료하지 않고 플래그만 세팅 → decode thread가 큐를 모두 소진한 후 종료
+                [self->queueCondition lock];
+                self->eofReached = YES;
+                [self->queueCondition signal];
+                [self->queueCondition unlock];
+            } else {
+                [self logToFile:[NSString stringWithFormat:@"FFmpeg## readThread error: %d", ret]];
+            }
+            break;
+        }
+
+        [self->queueCondition lock];
+        // 큐가 꽉 차면 decode thread가 소비할 때까지 대기 (최대 5000패킷 ≈ 60초 버퍼)
+        while (self->packetQueue.count >= 5000 && !self->decodingStopped) {
+            [self->queueCondition wait];
+        }
+        if (!self->decodingStopped) {
+            [self->packetQueue addObject:[NSValue valueWithPointer:pkt]];
+            [self->queueCondition signal];
+        } else {
+            av_packet_free(&pkt);
+        }
+        [self->queueCondition unlock];
+    }
+
+    // decode thread가 대기 중일 수 있으므로 깨워서 종료 확인하게 함
+    [self->queueCondition lock];
+    [self->queueCondition broadcast];
+    [self->queueCondition unlock];
+}
+
+- (void)decoding {
+    if (usePacketQueue) {
+        [self decodingWithQueue];
+    } else {
+        [self decodingOriginal];
+    }
+}
+
+- (void)decodingWithQueue {
+    if (currentState != 1) { [self sendCurrentState:1]; }
+    vFrame = av_frame_alloc();
+    aFrame = av_frame_alloc();
+    packetQueue = [NSMutableArray array];
+
+    outputFrameSize = CGSizeMake(self->pVCtx->width, self->pVCtx->height);
+    [self logToFile:[NSString stringWithFormat:@"FFmpeg## Video Resolution: %.0f x %.0f", outputFrameSize.width, outputFrameSize.height]];
+
+    // Read thread 시작: pause 중에도 독립적으로 패킷 수신 지속 → decoder state 보존, IDR 불필요
+    dispatch_async(mReadQueue, ^{ [self readThread]; });
+
+    if (currentState != 2) { [self sendCurrentState:2]; }
+
+    while (!self->decodingStopped) {
+
+        [self->queueCondition lock];
+
+        BOOL wasPaused = NO;
+        // pause 중이거나 큐가 비어있으면 대기
+        while (!self->decodingStopped && (self->isPaused || self->packetQueue.count == 0)) {
+
+            // 큐가 비었고 EOF에 도달했으면 → 영상 끝까지 재생 완료
+            if (!self->isPaused && self->packetQueue.count == 0 && self->eofReached) {
+                [self->queueCondition unlock];
+                [self stopDecoding];
+                if (self->currentState != 6) { [self sendCurrentState:6]; }
+                goto decoding_done;
+            }
+
+            if (self->isPaused) {
+                wasPaused = YES;
+                if (self->isPlaying) {
+                    self->isPlaying = NO;
+                    if (self->_player.isPlaying) { [self->_player stop]; }
+                    if (self->currentState != 5) { [self sendCurrentState:5]; }
+                }
+                if (self->isSeeking) {
+                    [self logToFile:@"FFmpeg## readSeek"];
+                    // 큐에 남은 패킷 전부 폐기 후 seek
+                    for (NSValue *w in self->packetQueue) {
+                        AVPacket *p = (AVPacket *)[w pointerValue];
+                        av_packet_free(&p);
+                    }
+                    [self->packetQueue removeAllObjects];
+                    double target = self->seekTarget;
+                    self->isSeeking = NO;
+                    [self->queueCondition signal]; // read thread 깨우기 (큐 공간 생김)
+                    [self->queueCondition unlock];
+
+                    [self readSeek:target];
+                    if (self->pVCtx) avcodec_flush_buffers(self->pVCtx);
+                    if (self->pACtx) avcodec_flush_buffers(self->pACtx);
+                    self->firstAudioFrameSeen = NO;
+
+                    [self->queueCondition lock];
+                    wasPaused = NO;
+                }
+            }
+
+            [self->queueCondition wait];
+        }
+
+        if (self->decodingStopped) {
+            [self->queueCondition unlock];
+            break;
+        }
+
+        // pause → resume 전환: A/V sync 재보정
+        if (!self->isPlaying) {
+            self->isPlaying = YES;
+            if (wasPaused) { self->firstAudioFrameSeen = NO; }
+            if (self.player && !self.player.isPlaying) { [self.player play]; }
+            if (self->currentState != 4) { [self sendCurrentState:4]; }
+            if (self->currentState != 2) { [self sendCurrentState:2]; }
+        }
+
+        // 큐에서 패킷 꺼내기
+        NSValue *wrapper = self->packetQueue.firstObject;
+        [self->packetQueue removeObjectAtIndex:0];
+        [self->queueCondition signal]; // read thread에 큐 공간 생겼음을 알림
+        [self->queueCondition unlock];
+
+        AVPacket *pkt = (AVPacket *)[wrapper pointerValue];
+
+        [self->_delegate receivedVideoSize:outputFrameSize];
+
+        /*NSString *trackTag = (pkt->stream_index == vidx) ? @"V" : ((pkt->stream_index == aidx) ? @"A" : @"?");
+        [self logToFile:[NSString stringWithFormat:@"FFmpeg## [PKT.%@] pts=%lld dts=%lld", trackTag, (long long)pkt->pts, (long long)pkt->dts]];*/
+
+        if (pkt->stream_index == vidx) {
+            if ([self sendPacket:pVCtx packet:pkt] >= 0) {
+                int ret = [self receiveFrame:pVCtx frame:vFrame];
+                if (ret >= 0) {
+                    if (!videoFirstPacketLogged) {
+                        videoFirstPacketLogged = YES;
+                        AVRational tb = pVStream->time_base;
+                        [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Video] first frame — frame_pts=%lld best_effort=%lld pkt_pts=%lld tb=%d/%d",
+                            (long long)vFrame->pts, (long long)vFrame->best_effort_timestamp, (long long)pkt->pts, tb.num, tb.den]];
+                    }
+                    if (!videoFirstValidPTSLogged) {
+                        int64_t rawPTS = (vFrame->pts != AV_NOPTS_VALUE) ? vFrame->pts : vFrame->best_effort_timestamp;
+                        AVRational tb = pVStream->time_base;
+                        if (rawPTS != AV_NOPTS_VALUE && tb.den > 0) {
+                            videoFirstValidPTSLogged = YES;
+                            double ptsSec = (double)rawPTS * tb.num / tb.den;
+                            [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Video] first valid PTS — frame_pts=%lld best_effort=%lld pts_sec=%.4f",
+                                (long long)vFrame->pts, (long long)vFrame->best_effort_timestamp, ptsSec]];
+                        }
+                    }
+                    if (aidx < 0) { // 오디오가 없는 영상(타임랩스 등)
+                        [self getCurrentTime:vFrame stream:pVStream];
+                    }
+                    [self drawImage];
+                }
+            }
+        }
+        if (pkt->stream_index == aidx) {
+            if ([self sendPacket:pACtx packet:pkt] >= 0) {
+                int ret = [self receiveFrame:pACtx frame:aFrame];
+                if (ret >= 0) {
+                    if (!audioFirstPacketLogged) {
+                        int64_t rawPTS = (aFrame->pts != AV_NOPTS_VALUE) ? aFrame->pts : aFrame->best_effort_timestamp;
+                        if (rawPTS != AV_NOPTS_VALUE && pAStream) {
+                            audioFirstPacketLogged = YES;
+                            AVRational tb = pAStream->time_base;
+                            double ptsSec = (double)rawPTS * tb.num / tb.den;
+                            int64_t dts = aFrame->pkt_dts;
+                            [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Audio] first packet — pts=%lld dts=%lld tb=%d/%d pts_sec=%.4f sampleRate=%dHz",
+                                (long long)rawPTS, (long long)dts, tb.num, tb.den, ptsSec, aFrame->sample_rate]];
+                        }
+                    }
+                    // AV sync: audio PTS 기반으로 decode loop 속도 제어
+                    int64_t syncPTS = (aFrame->pts != AV_NOPTS_VALUE) ? aFrame->pts : aFrame->best_effort_timestamp;
+                    if (syncPTS != AV_NOPTS_VALUE && pAStream) {
+                        double ptsSec = syncPTS * av_q2d(pAStream->time_base);
+                        struct timeval tv;
+                        gettimeofday(&tv, NULL);
+                        double now = tv.tv_sec + tv.tv_usec / 1e6;
+                        if (!firstAudioFrameSeen) {
+                            firstAudioFrameSeen = YES;
+                            decodingStartWallTime = now;
+                            decodingStartPTS = ptsSec;
+                        } else {
+                            double sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime);
+                            if (sleepSec > 0.001 && sleepSec < 1.0) {
+                                usleep((useconds_t)(sleepSec * 1e6));
+                            }
+                        }
+                    }
+                    [self getCurrentTime:aFrame stream:pAStream];
+                    [self drawAudio];
+                }
+            }
+        }
+
+        av_packet_free(&pkt);
+    }
+
+decoding_done:
+    // Read thread가 av_read_frame 중일 수 있으므로 완전히 종료될 때까지 대기.
+    // clear()에서 pFormatContext를 해제하기 전에 반드시 read thread가 끝나야 함.
+    dispatch_sync(mReadQueue, ^{});
+    [self clear];
+}
+
+// 기존 단일 루프 방식: av_read_pause/av_read_play로 서버 제어
+- (void)decodingOriginal {
     if (currentState != 1) { [self sendCurrentState:1]; }
     vFrame = av_frame_alloc();
     aFrame = av_frame_alloc();
     packet = *av_packet_alloc();
-    
+
     outputFrameSize = CGSizeMake(self->pVCtx->width, self->pVCtx->height);
     [self logToFile:[NSString stringWithFormat:@"FFmpeg## Video Resolution: %.0f x %.0f", outputFrameSize.width, outputFrameSize.height]];
 
     while (!self->decodingStopped && pFormatContext != NULL) {
-        
+
         if (currentState != 2) { [self sendCurrentState:2]; }
-        
+
         while (!self->decodingStopped && [self readFrame:&packet] >= 0) {
-            
+
             [self->_delegate receivedVideoSize:outputFrameSize];
-            
-            [self->pauseCondition lock];
-            
+
+            [self->queueCondition lock];
+
+            BOOL wasPaused = NO;
             while (!self->decodingStopped && self->isPaused) {
+                wasPaused = YES;
                 [self readPause];
-                if (_player.isPlaying) {
-                    [_player pause];
-                }
+                if (_player.isPlaying) { [_player stop]; }
                 if (self->isSeeking) {
                     [self logToFile:@"FFmpeg## readSeek"];
                     self->isSeeking = NO;
                     [self readSeek:seekTarget];
                 }
-                [self->pauseCondition wait];
+                [self->queueCondition wait];
             }
-            [self->pauseCondition unlock];
-            
+            [self->queueCondition unlock];
+
+            if (wasPaused) { firstAudioFrameSeen = NO; }
+
             if (!self->isPlaying) {
                 [self readPlay];
                 if (currentState != 2) { [self sendCurrentState:2]; }
             }
 
+            /*NSString *trackTag = (packet.stream_index == vidx) ? @"V" : ((packet.stream_index == aidx) ? @"A" : @"?");
+            [self logToFile:[NSString stringWithFormat:@"FFmpeg## [PKT.%@] pts=%lld dts=%lld", trackTag, (long long)packet.pts, (long long)packet.dts]];*/
+
             if (packet.stream_index == vidx) {
                 if ([self sendPacket:pVCtx packet:&packet] >= 0) {
                     int ret = [self receiveFrame:pVCtx frame:vFrame];
                     if (ret >= 0) {
-                        [self getCurrentTime:vFrame stream:pVStream];
+                        if (!videoFirstPacketLogged) {
+                            videoFirstPacketLogged = YES;
+                            AVRational tb = pVStream->time_base;
+                            [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Video] first frame — frame_pts=%lld best_effort=%lld pkt_pts=%lld tb=%d/%d",
+                                (long long)vFrame->pts, (long long)vFrame->best_effort_timestamp, (long long)packet.pts, tb.num, tb.den]];
+                        }
+                        if (!videoFirstValidPTSLogged) {
+                            int64_t rawPTS = (vFrame->pts != AV_NOPTS_VALUE) ? vFrame->pts : vFrame->best_effort_timestamp;
+                            AVRational tb = pVStream->time_base;
+                            if (rawPTS != AV_NOPTS_VALUE && tb.den > 0) {
+                                videoFirstValidPTSLogged = YES;
+                                double ptsSec = (double)rawPTS * tb.num / tb.den;
+                                [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Video] first valid PTS — frame_pts=%lld best_effort=%lld pts_sec=%.4f",
+                                    (long long)vFrame->pts, (long long)vFrame->best_effort_timestamp, ptsSec]];
+                            }
+                        }
+                        if (aidx < 0) {
+                            [self getCurrentTime:vFrame stream:pVStream];
+                        }
                         [self drawImage];
                     }
                 }
@@ -360,6 +634,35 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
                 if ([self sendPacket:pACtx packet:&packet] >= 0) {
                     int ret = [self receiveFrame:pACtx frame:aFrame];
                     if (ret >= 0) {
+                        if (!audioFirstPacketLogged) {
+                            int64_t rawPTS = (aFrame->pts != AV_NOPTS_VALUE) ? aFrame->pts : aFrame->best_effort_timestamp;
+                            if (rawPTS != AV_NOPTS_VALUE && pAStream) {
+                                audioFirstPacketLogged = YES;
+                                AVRational tb = pAStream->time_base;
+                                double ptsSec = (double)rawPTS * tb.num / tb.den;
+                                int64_t dts = aFrame->pkt_dts;
+                                [self logToFile:[NSString stringWithFormat:@"FFmpeg## [Audio] first packet — pts=%lld dts=%lld tb=%d/%d pts_sec=%.4f sampleRate=%dHz",
+                                    (long long)rawPTS, (long long)dts, tb.num, tb.den, ptsSec, aFrame->sample_rate]];
+                            }
+                        }
+                        int64_t syncPTS = (aFrame->pts != AV_NOPTS_VALUE) ? aFrame->pts : aFrame->best_effort_timestamp;
+                        if (syncPTS != AV_NOPTS_VALUE && pAStream) {
+                            double ptsSec = syncPTS * av_q2d(pAStream->time_base);
+                            struct timeval tv;
+                            gettimeofday(&tv, NULL);
+                            double now = tv.tv_sec + tv.tv_usec / 1e6;
+                            if (!firstAudioFrameSeen) {
+                                firstAudioFrameSeen = YES;
+                                decodingStartWallTime = now;
+                                decodingStartPTS = ptsSec;
+                            } else {
+                                double sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime);
+                                if (sleepSec > 0.001 && sleepSec < 1.0) {
+                                    usleep((useconds_t)(sleepSec * 1e6));
+                                }
+                            }
+                        }
+                        [self getCurrentTime:aFrame stream:pAStream];
                         [self drawAudio];
                     }
                 }
@@ -476,7 +779,8 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
         ptsOffset = 0;
         hasPendingSeek = YES;
         pendingSeekSeconds = seconds;
-        
+        firstAudioFrameSeen = NO;
+
         int64_t timestamp = (int64_t)(seconds * AV_TIME_BASE);
 
         // 디코더 상태 초기화
@@ -615,54 +919,46 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
 
 - (void) drawAudio {
     if (self->decodingStopped) return;
-    
-    AVAudioChannelLayout *channelLayout = [[AVAudioChannelLayout alloc] initWithLayoutTag:kAudioChannelLayoutTag_Stereo];
+
+    int channels = pACtx->ch_layout.nb_channels;
+    AudioChannelLayoutTag layoutTag = (channels == 1) ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
+    AVAudioChannelLayout *channelLayout = [[AVAudioChannelLayout alloc] initWithLayoutTag:layoutTag];
     AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
                                                              sampleRate:aFrame->sample_rate
                                                            interleaved:NO
                                                          channelLayout:channelLayout];
-    
-    if (![self.player isPlaying]) {
+
+    // 엔진은 한 번만 초기화 (버퍼 언더런 시 재초기화 금지)
+    if (!engineInitialized) {
+        engineInitialized = YES;
         self.engine = [[AVAudioEngine alloc] init];
         self.player = [[AVAudioPlayerNode alloc] init];
         self.player.volume = 1.0;
         [self.engine attachNode:self.player];
-
-        AVAudioMixerNode *mainMixer = [self.engine mainMixerNode];
-        
-        [self.engine connect:self.player to:mainMixer format:format];
-        
-        if (!self.engine.isRunning) {
-            [self.engine prepare];
-            NSError *error;
-            BOOL success;
-            success = [self.engine startAndReturnError:&error];
-            NSAssert(success, @"couldn't start engine, %@", [error localizedDescription]);
-        }
+        [self.engine connect:self.player to:self.engine.mainMixerNode format:format];
+        [self.engine prepare];
+        NSError *error;
+        BOOL success = [self.engine startAndReturnError:&error];
+        NSAssert(success, @"couldn't start engine, %@", [error localizedDescription]);
+        [self.player play];
+    } else if (self.player && !self.player.isPlaying) {
+        // pause 후 resume 시 player 재시작
         [self.player play];
     }
-    
-    NSData *data = [self playAudioFrame:aFrame];
-    AVAudioPCMBuffer *pcmBuffer = [[AVAudioPCMBuffer alloc]
-                                  initWithPCMFormat:format
-                                  frameCapacity:(uint32_t)(data.length)
-                                  /format.streamDescription->mBytesPerFrame];
 
-    pcmBuffer.frameLength = pcmBuffer.frameCapacity;
+    int nb_samples = aFrame->nb_samples;
+    AVAudioPCMBuffer *pcmBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:nb_samples];
+    pcmBuffer.frameLength = nb_samples;
 
-    [data getBytes:*pcmBuffer.floatChannelData length:data.length];
+    // planar(non-interleaved) 포맷: 채널별로 data[ch]에 분리 저장됨
+    int numChannels = (int)MIN(channels, (int)format.channelCount);
+    for (int ch = 0; ch < numChannels; ch++) {
+        if (aFrame->data[ch]) {
+            memcpy(pcmBuffer.floatChannelData[ch], aFrame->data[ch], nb_samples * sizeof(float));
+        }
+    }
 
     [self.player scheduleBuffer:pcmBuffer completionHandler:nil];
-}
-
-- (NSData *)playAudioFrame:(AVFrame *)audioFrame {
-    
-    int bytesPerSample = av_get_bytes_per_sample(pACtx->sample_fmt);
-    int channels = pACtx->ch_layout.nb_channels; // 최신 FFmpeg (5.x 이상)에서는 ch_layout 사용
-    int dataSize = bytesPerSample * channels * audioFrame->nb_samples;
-
-    NSData *audioData = [NSData dataWithBytes:audioFrame->data[0] length:dataSize];
-    return audioData;
 }
 
 @end
