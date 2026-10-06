@@ -1,6 +1,6 @@
 #import "FFmpegDecoder.h"
 #include <sys/time.h>
-#define FFMPEG_DECODER_VERSION @"1.0.8"
+#define FFMPEG_DECODER_VERSION @"1.0.9"
 
 static __weak FFmpegDecoder *gCurrentDecoder = nil;
 
@@ -505,6 +505,25 @@ static void ffmpeg_log_callback(void* ptr, int level, const char* fmt, va_list v
                     }
                     if (aidx < 0) { // 오디오가 없는 영상(타임랩스 등)
                         [self getCurrentTime:vFrame stream:pVStream];
+                        // 오디오가 없으면 sleep 로직이 없으므로 비디오 PTS로 직접 속도 제어.
+                        // pause 중 큐에 쌓인 패킷을 resume 후 풀속도로 소진하면 시간이 점프하는 문제 방지.
+                        int64_t videoPTS = (vFrame->pts != AV_NOPTS_VALUE) ? vFrame->pts : vFrame->best_effort_timestamp;
+                        if (videoPTS != AV_NOPTS_VALUE) {
+                            double ptsSec = videoPTS * av_q2d(pVStream->time_base);
+                            struct timeval tv;
+                            gettimeofday(&tv, NULL);
+                            double now = tv.tv_sec + tv.tv_usec / 1e6;
+                            if (!firstAudioFrameSeen) {
+                                firstAudioFrameSeen = YES;
+                                decodingStartWallTime = now;
+                                decodingStartPTS = ptsSec;
+                            } else {
+                                double sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime);
+                                if (sleepSec > 0.001 && sleepSec < 2.0) {
+                                    usleep((useconds_t)(sleepSec * 1e6));
+                                }
+                            }
+                        }
                     }
                     [self drawImage];
                 }
