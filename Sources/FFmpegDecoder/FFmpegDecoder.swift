@@ -76,7 +76,14 @@ import FFmpegCBridge
     private var pendingSeekSeconds: Double = 0
     private var needLog = false
     private var needInterrupt = false
-    private let pauseCondition = NSCondition()
+    private let queueCondition = NSCondition()
+    private var packetQueue: [UnsafeMutablePointer<AVPacket>] = []
+    private let readQueue = DispatchQueue(label: "com.ffmpeg.readqueue")
+    private var eofReached = false
+    private var usePacketQueue = false
+    private var firstAudioFrameSeen = false
+    private var decodingStartWallTime: Double = 0
+    private var decodingStartPTS: Double = 0
     private var lastRescaledPTS: Int64 = -1
     private var ptsOffset: Int64 = 0
     private var currentState: Int = 0
@@ -114,14 +121,28 @@ import FFmpegCBridge
                                      withOptions options: [String: String],
                                      needLog: Bool,
                                      needInterrupt: Bool) {
+        startStreaming(url, withOptions: options, needLog: needLog,
+                       needInterrupt: needInterrupt, usePacketQueue: false)
+    }
+
+    @objc public func startStreaming(_ url: String,
+                                     withOptions options: [String: String],
+                                     needLog: Bool,
+                                     needInterrupt: Bool,
+                                     usePacketQueue: Bool) {
         stoppedFlag.pointee = false
         decodingStopped = false
+        eofReached = false
+        self.usePacketQueue = usePacketQueue
         self.needLog = needLog
         self.needInterrupt = needInterrupt
         sourceURL = url
         frameStartPTS = -1
         frameStartWallTime = 0
         rtspPaused = false
+        firstAudioFrameSeen = false
+        decodingStartWallTime = 0
+        decodingStartPTS = 0
         let group = decodingGroup
         group.enter()
         decodingQueue.async { [weak self, group] in
@@ -133,43 +154,34 @@ import FFmpegCBridge
     @objc public func stopDecoding() {
         log("FFmpeg## stopDecoding")
         stoppedFlag.pointee = true
-        pauseCondition.lock()
+        queueCondition.lock()
         let shouldNotify = !decodingStopped && currentState != 0
         decodingStopped = true
-        pauseCondition.signal()
-        pauseCondition.unlock()
+        queueCondition.broadcast()
+        queueCondition.unlock()
         if shouldNotify { sendState(.stop) }
     }
 
     @objc public func pause() {
-        decodingQueue.async { [weak self] in
-            guard let self else { return }
-            pauseCondition.lock()
-            isPaused = true
-            pauseCondition.unlock()
-        }
+        queueCondition.lock()
+        isPaused = true
+        queueCondition.unlock()
     }
 
     @objc public func resume() {
-        decodingQueue.async { [weak self] in
-            guard let self else { return }
-            pauseCondition.lock()
-            isPaused = false
-            pauseCondition.signal()
-            pauseCondition.unlock()
-        }
+        queueCondition.lock()
+        isPaused = false
+        queueCondition.signal()
+        queueCondition.unlock()
     }
 
     @objc public func seek(_ seconds: Double) {
-        decodingQueue.async { [weak self] in
-            guard let self else { return }
-            log("FFmpeg## isSeeking")
-            pauseCondition.lock()
-            seekTarget = seconds
-            isSeeking = true
-            pauseCondition.signal()
-            pauseCondition.unlock()
-        }
+        log("FFmpeg## isSeeking")
+        queueCondition.lock()
+        seekTarget = seconds
+        isSeeking = true
+        queueCondition.signal()
+        queueCondition.unlock()
     }
 
     @objc public func isPlaying() -> Bool {
@@ -346,6 +358,207 @@ import FFmpegCBridge
     // MARK: - Private: Decode loop
 
     private func decoding() {
+        if usePacketQueue {
+            decodingWithQueue()
+        } else {
+            decodingOriginal()
+        }
+    }
+
+    // Read thread: pause 중에도 독립적으로 패킷 수신 지속 → decoder state 보존, IDR 불필요
+    private func readThread() {
+        while !decodingStopped {
+            guard let pkt = av_packet_alloc() else { break }
+            let ret = av_read_frame(pFormatContext, pkt)
+
+            if ret < 0 {
+                var toFree: UnsafeMutablePointer<AVPacket>? = pkt
+                av_packet_free(&toFree)
+                if ret == kFFmpegErrorEOF {
+                    log("FFmpeg## readThread EOF")
+                    queueCondition.lock()
+                    eofReached = true
+                    queueCondition.signal()
+                    queueCondition.unlock()
+                } else {
+                    log("FFmpeg## readThread error: \(ret)")
+                }
+                break
+            }
+
+            queueCondition.lock()
+            // 큐가 꽉 차면 decode thread가 소비할 때까지 대기 (최대 5000패킷 ≈ 60초 버퍼)
+            while packetQueue.count >= 5000 && !decodingStopped {
+                queueCondition.wait()
+            }
+            if !decodingStopped {
+                packetQueue.append(pkt)
+                queueCondition.signal()
+            } else {
+                var toFree: UnsafeMutablePointer<AVPacket>? = pkt
+                av_packet_free(&toFree)
+            }
+            queueCondition.unlock()
+        }
+
+        // decode thread가 대기 중일 수 있으므로 깨워서 종료 확인하게 함
+        queueCondition.lock()
+        queueCondition.broadcast()
+        queueCondition.unlock()
+    }
+
+    private func decodingWithQueue() {
+        if currentState != 1 { sendState(.preparing) }
+
+        vFrame = av_frame_alloc()
+        aFrame = av_frame_alloc()
+        packetQueue = []
+
+        if let vCtx = pVCtx {
+            outputFrameSize = CGSize(width: CGFloat(vCtx.pointee.width), height: CGFloat(vCtx.pointee.height))
+        }
+        log("FFmpeg## Video Resolution: \(Int(outputFrameSize.width)) x \(Int(outputFrameSize.height))")
+
+        readQueue.async { [weak self] in self?.readThread() }
+
+        if currentState != 2 { sendState(.readyToPlay) }
+
+        outerLoop: while !decodingStopped {
+            queueCondition.lock()
+
+            var wasPaused = false
+            while !decodingStopped && (isPaused || packetQueue.isEmpty) {
+                // 큐가 비었고 EOF에 도달했으면 → 영상 끝까지 재생 완료
+                if !isPaused && packetQueue.isEmpty && eofReached {
+                    queueCondition.unlock()
+                    stopDecoding()
+                    if currentState != 6 { sendState(.playedToTheEnd) }
+                    break outerLoop
+                }
+
+                if isPaused {
+                    wasPaused = true
+                    if isPlayingInternal {
+                        isPlayingInternal = false
+                        if player?.isPlaying == true { player?.stop() }
+                        if currentState != 5 { sendState(.paused) }
+                    }
+                    if isSeeking {
+                        log("FFmpeg## readSeek")
+                        // 큐에 남은 패킷 전부 폐기 후 seek
+                        for pkt in packetQueue {
+                            var p: UnsafeMutablePointer<AVPacket>? = pkt
+                            av_packet_free(&p)
+                        }
+                        packetQueue.removeAll()
+                        let target = seekTarget
+                        isSeeking = false
+                        queueCondition.signal()  // read thread 깨우기 (큐 공간 생김)
+                        queueCondition.unlock()
+
+                        readSeek(target)
+                        firstAudioFrameSeen = false
+
+                        queueCondition.lock()
+                        wasPaused = false
+                    }
+                }
+
+                queueCondition.wait()
+            }
+
+            if decodingStopped {
+                queueCondition.unlock()
+                break
+            }
+
+            // pause → resume 전환: A/V sync 재보정
+            if !isPlayingInternal {
+                isPlayingInternal = true
+                if wasPaused { firstAudioFrameSeen = false }
+                if player != nil && player?.isPlaying != true { player?.play() }
+                if currentState != 4 { sendState(.bufferFinished) }
+                if currentState != 2 { sendState(.readyToPlay) }
+            }
+
+            // 큐에서 패킷 꺼내기
+            let pkt = packetQueue.removeFirst()
+            queueCondition.signal()  // read thread에 큐 공간 생겼음을 알림
+            queueCondition.unlock()
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                delegate?.receivedVideoSize(outputFrameSize)
+            }
+
+            if pkt.pointee.stream_index == vidx, let vCtx = pVCtx, let vF = vFrame {
+                if avcodec_send_packet(vCtx, pkt) >= 0,
+                   avcodec_receive_frame(vCtx, vF) >= 0 {
+                    if aidx < 0, let vStream = pVStream {
+                        // 오디오가 없는 영상(타임랩스): 비디오 PTS로 직접 속도 제어
+                        // pause 중 큐에 쌓인 패킷을 resume 후 풀속도로 소진하면 시간이 점프하는 문제 방지
+                        getCurrentTime(vF, stream: vStream)
+                        let videoPTS = vF.pointee.pts != kFFmpegNoPTSValue
+                            ? vF.pointee.pts : vF.pointee.best_effort_timestamp
+                        if videoPTS != kFFmpegNoPTSValue {
+                            let tb = vStream.pointee.time_base
+                            let ptsSec = Double(videoPTS) * Double(tb.num) / Double(tb.den)
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if !firstAudioFrameSeen {
+                                firstAudioFrameSeen = true
+                                decodingStartWallTime = now
+                                decodingStartPTS = ptsSec
+                            } else {
+                                let sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime)
+                                if sleepSec > 0.001 && sleepSec < 2.0 {
+                                    usleep(UInt32(sleepSec * 1_000_000))
+                                }
+                            }
+                        }
+                    }
+                    drawImage()
+                }
+            }
+
+            if pkt.pointee.stream_index == aidx, let aCtx = pACtx, let aF = aFrame {
+                if avcodec_send_packet(aCtx, pkt) >= 0 {
+                    while avcodec_receive_frame(aCtx, aF) == 0 {
+                        // AV sync: audio PTS 기반으로 decode loop 속도 제어
+                        let syncPTS = aF.pointee.pts != kFFmpegNoPTSValue
+                            ? aF.pointee.pts : aF.pointee.best_effort_timestamp
+                        if syncPTS != kFFmpegNoPTSValue, let aStream = pAStream {
+                            let tb = aStream.pointee.time_base
+                            let ptsSec = Double(syncPTS) * Double(tb.num) / Double(tb.den)
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if !firstAudioFrameSeen {
+                                firstAudioFrameSeen = true
+                                decodingStartWallTime = now
+                                decodingStartPTS = ptsSec
+                            } else {
+                                let sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime)
+                                if sleepSec > 0.001 && sleepSec < 1.0 {
+                                    usleep(UInt32(sleepSec * 1_000_000))
+                                }
+                            }
+                        }
+                        if let aStream = pAStream { getCurrentTime(aF, stream: aStream) }
+                        drawAudio()
+                    }
+                }
+            }
+
+            var toFree: UnsafeMutablePointer<AVPacket>? = pkt
+            av_packet_free(&toFree)
+        }
+
+        // Read thread가 av_read_frame 중일 수 있으므로 완전히 종료될 때까지 대기.
+        // clearResources()에서 pFormatContext를 해제하기 전에 반드시 read thread가 끝나야 함.
+        readQueue.sync {}
+        clearResources()
+    }
+
+    // 기존 단일 루프 방식: av_read_pause/av_read_play로 서버 제어
+    private func decodingOriginal() {
         if currentState != 1 { sendState(.preparing) }
 
         vFrame = av_frame_alloc()
@@ -366,11 +579,11 @@ import FFmpegCBridge
                     delegate?.receivedVideoSize(outputFrameSize)
                 }
 
-                pauseCondition.lock()
+                queueCondition.lock()
                 if !decodingStopped && isPaused {
                     if isPlayingInternal {
                         _ = readPause()
-                        if player?.isPlaying == true { player?.pause() }
+                        if player?.isPlaying == true { player?.stop() }
                     }
                 }
                 while !decodingStopped && isPaused {
@@ -379,17 +592,16 @@ import FFmpegCBridge
                         isSeeking = false
                         _ = readSeek(seekTarget)
                     }
-                    pauseCondition.wait()
+                    queueCondition.wait()
                 }
-                // pause/seek/resume이 모두 디코딩 루프보다 먼저 실행된 경우
-                // isPaused가 이미 false로 돌아와 while 루프를 진입하지 못했어도 seek를 처리
+                // pause/seek/resume이 모두 디코딩 루프보다 먼저 실행된 경우 처리
                 if isSeeking {
                     log("FFmpeg## readSeek (playing)")
                     isSeeking = false
                     if player?.isPlaying == true { player?.stop() }
                     _ = readSeek(seekTarget)
                 }
-                pauseCondition.unlock()
+                queueCondition.unlock()
 
                 if !isPlayingInternal {
                     _ = readPlay()
