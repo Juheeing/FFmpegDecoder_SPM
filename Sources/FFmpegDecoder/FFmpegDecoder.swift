@@ -79,6 +79,7 @@ import FFmpegCBridge
     private let queueCondition = NSCondition()
     private var packetQueue: [UnsafeMutablePointer<AVPacket>] = []
     private let readQueue = DispatchQueue(label: "com.ffmpeg.readqueue")
+    private let readContextLock = NSLock()
     private var eofReached = false
     private var usePacketQueue = false
     private var firstAudioFrameSeen = false
@@ -171,7 +172,7 @@ import FFmpegCBridge
     @objc public func resume() {
         queueCondition.lock()
         isPaused = false
-        queueCondition.signal()
+        queueCondition.broadcast()
         queueCondition.unlock()
     }
 
@@ -369,7 +370,9 @@ import FFmpegCBridge
     private func readThread() {
         while !decodingStopped {
             guard let pkt = av_packet_alloc() else { break }
+            readContextLock.lock()
             let ret = av_read_frame(pFormatContext, pkt)
+            readContextLock.unlock()
 
             if ret < 0 {
                 var toFree: UnsafeMutablePointer<AVPacket>? = pkt
@@ -379,7 +382,13 @@ import FFmpegCBridge
                     queueCondition.lock()
                     eofReached = true
                     queueCondition.signal()
+                    // seek이 발생하면 eofReached = false + signal로 깨어나 새 위치에서 재개
+                    // stopDecoding이면 decodingStopped = true → 루프 탈출
+                    while eofReached && !decodingStopped {
+                        queueCondition.wait()
+                    }
                     queueCondition.unlock()
+                    if !decodingStopped { continue }
                 } else {
                     log("FFmpeg## readThread error: \(ret)")
                 }
@@ -445,7 +454,7 @@ import FFmpegCBridge
                     }
                     if isSeeking {
                         log("FFmpeg## readSeek")
-                        // 큐에 남은 패킷 전부 폐기 후 seek
+                        // 큐에 남은 패킷 전부 폐기 (1차)
                         for pkt in packetQueue {
                             var p: UnsafeMutablePointer<AVPacket>? = pkt
                             av_packet_free(&p)
@@ -456,10 +465,21 @@ import FFmpegCBridge
                         queueCondition.signal()  // read thread 깨우기 (큐 공간 생김)
                         queueCondition.unlock()
 
+                        // readSeek 내부: readContextLock으로 av_seek_frame과 av_read_frame을 직렬화
                         readSeek(target)
                         firstAudioFrameSeen = false
 
+                        // read thread가 seek 전 마지막으로 읽은 old-position 패킷을
+                        // queueCondition 경합 타이밍에 따라 큐에 넣었을 수 있으므로 2차 플러시
                         queueCondition.lock()
+                        for pkt in packetQueue {
+                            var p: UnsafeMutablePointer<AVPacket>? = pkt
+                            av_packet_free(&p)
+                        }
+                        packetQueue.removeAll()
+                        // EOF 후 seek이면 read thread가 EOF 대기 중 → eofReached = false + signal로 재개
+                        eofReached = false
+                        queueCondition.signal()
                         wasPaused = false
                     }
                 }
@@ -509,7 +529,8 @@ import FFmpegCBridge
                                 decodingStartWallTime = now
                                 decodingStartPTS = ptsSec
                             } else {
-                                let sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime)
+                                // playbackRate 반영: 0.5x → 2배 느리게
+                                let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
                                 if sleepSec > 0.001 && sleepSec < 2.0 {
                                     usleep(UInt32(sleepSec * 1_000_000))
                                 }
@@ -535,7 +556,9 @@ import FFmpegCBridge
                                 decodingStartWallTime = now
                                 decodingStartPTS = ptsSec
                             } else {
-                                let sleepSec = (ptsSec - decodingStartPTS) - (now - decodingStartWallTime)
+                                // playbackRate 반영: varispeed가 0.5x로 오디오를 느리게 재생하면
+                                // 디코더도 0.5x 속도로 실행해야 video와 sync가 맞음
+                                let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
                                 if sleepSec > 0.001 && sleepSec < 1.0 {
                                     usleep(UInt32(sleepSec * 1_000_000))
                                 }
@@ -588,20 +611,31 @@ import FFmpegCBridge
                 }
                 while !decodingStopped && isPaused {
                     if isSeeking {
-                        log("FFmpeg## readSeek")
+                        // readSeek 내부에서 DispatchQueue.main.sync를 호출하므로
+                        // queueCondition을 잡은 채로 호출하면 main thread가 seek() →
+                        // queueCondition.lock() 시도 시 데드락 발생 → 락 해제 후 호출
+                        let target = seekTarget
                         isSeeking = false
-                        _ = readSeek(seekTarget)
+                        queueCondition.unlock()
+                        log("FFmpeg## readSeek")
+                        _ = readSeek(target)
+                        queueCondition.lock()
+                        continue
                     }
                     queueCondition.wait()
                 }
                 // pause/seek/resume이 모두 디코딩 루프보다 먼저 실행된 경우 처리
+                var playingSeekTarget: Double = -1
                 if isSeeking {
-                    log("FFmpeg## readSeek (playing)")
+                    playingSeekTarget = seekTarget
                     isSeeking = false
                     if player?.isPlaying == true { player?.stop() }
-                    _ = readSeek(seekTarget)
                 }
                 queueCondition.unlock()
+                if playingSeekTarget >= 0 {
+                    log("FFmpeg## readSeek (playing)")
+                    _ = readSeek(playingSeekTarget)
+                }
 
                 if !isPlayingInternal {
                     _ = readPlay()
@@ -703,8 +737,12 @@ import FFmpegCBridge
         avcodec_flush_buffers(pVCtx)
         avcodec_flush_buffers(pACtx)
 
+        // readContextLock: readThread의 av_read_frame과 av_seek_frame이 동시에 실행되면
+        // pFormatContext 내부 상태가 깨져 PPS/SPS 손실 → 여기서 직렬화
+        readContextLock.lock()
         let ret = av_seek_frame(pFormatContext, -1, timestamp,
                                 AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY)
+        readContextLock.unlock()
         log("FFmpeg## av_seek_frame to \(String(format: "%.2f", seconds)) sec (ts: \(timestamp)): \(ret)")
 
         if ret < 0 {
