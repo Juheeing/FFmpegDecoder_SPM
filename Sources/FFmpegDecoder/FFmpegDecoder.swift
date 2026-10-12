@@ -181,7 +181,7 @@ import FFmpegCBridge
         queueCondition.lock()
         seekTarget = seconds
         isSeeking = true
-        queueCondition.signal()
+        queueCondition.broadcast()
         queueCondition.unlock()
     }
 
