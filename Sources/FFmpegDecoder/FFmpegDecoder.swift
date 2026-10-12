@@ -193,7 +193,8 @@ import FFmpegCBridge
         varispeedNode?.rate = Float(rate)
         decodingQueue.async { [weak self] in
             self?.playbackRate = rate
-            self?.frameStartPTS = -1
+            self?.frameStartPTS = -1       // decodingOriginal용 throttleVideo baseline 리셋
+            self?.firstAudioFrameSeen = false  // decodingWithQueue A/V sync baseline 리셋
         }
     }
 
