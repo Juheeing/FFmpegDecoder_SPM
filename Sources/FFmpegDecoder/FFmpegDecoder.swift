@@ -31,7 +31,7 @@ import FFmpegCBridge
 
 @objc public final class FFmpegDecoder: NSObject {
 
-    private static let version = "1.0.7"
+    private static let version = "1.1.0"
 
     @objc public weak var delegate: (any DecoderDelegate)?
     @objc public var engine: AVAudioEngine?
