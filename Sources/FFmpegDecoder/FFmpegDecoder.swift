@@ -86,6 +86,7 @@ import FFmpegCBridge
     private var decodingStartWallTime: Double = 0
     private var decodingStartPTS: Double = 0
     private var lastRescaledPTS: Int64 = -1
+    private var lastRescaledAudioPTS: Int64 = -1
     private var ptsOffset: Int64 = 0
     private var currentState: Int = 0
 
@@ -195,6 +196,7 @@ import FFmpegCBridge
             self?.playbackRate = rate
             self?.frameStartPTS = -1       // decodingOriginal용 throttleVideo baseline 리셋
             self?.firstAudioFrameSeen = false  // decodingWithQueue A/V sync baseline 리셋
+            self?.lastRescaledAudioPTS = -1
         }
     }
 
@@ -737,6 +739,7 @@ import FFmpegCBridge
         }
 
         lastRescaledPTS = -1
+        lastRescaledAudioPTS = -1
         ptsOffset = 0
         hasPendingSeek = true
         pendingSeekSeconds = seconds
@@ -777,21 +780,26 @@ import FFmpegCBridge
                 ? frame.pointee.pts
                 : frame.pointee.best_effort_timestamp
 
+            let isAudioStream = stream.pointee.index == Int32(aidx)
             let currentTime: Int64
             if rawPts == kFFmpegNoPTSValue {
-                currentTime = lastRescaledPTS != -1 ? (lastRescaledPTS + ptsOffset) : 0
+                let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
+                currentTime = lastPTS != -1 ? (lastPTS + ptsOffset) : 0
             } else {
                 let rescaled = rescaleQ(rawPts, stream.pointee.time_base,
                                         AVRational(num: 1, den: 1))
                 if hasPendingSeek {
                     ptsOffset = Int64(pendingSeekSeconds) - rescaled
-                    lastRescaledPTS = rescaled
                     hasPendingSeek = false
+                    if isAudioStream { lastRescaledAudioPTS = rescaled }
+                    else { lastRescaledPTS = rescaled }
                 } else {
-                    if lastRescaledPTS != -1 && rescaled < lastRescaledPTS {
-                        ptsOffset += lastRescaledPTS
+                    let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
+                    if lastPTS != -1 && rescaled < lastPTS {
+                        ptsOffset += lastPTS
                     }
-                    lastRescaledPTS = rescaled
+                    if isAudioStream { lastRescaledAudioPTS = rescaled }
+                    else { lastRescaledPTS = rescaled }
                 }
                 currentTime = rescaled + ptsOffset
             }
