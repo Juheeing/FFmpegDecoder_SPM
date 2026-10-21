@@ -39,7 +39,7 @@ import FFmpegCBridge
     /// 영상 회전 각도. 0(기본값), 90, 270만 유효.
     @objc public var rotationDegrees: Int = 0
     
-    private var varispeedNode: AVAudioUnitVarispeed?
+    private var varispeedNode: AVAudioUnitTimePitch?
     private var playbackRate: Double = 1.0
 
     // FFmpeg C context pointers
@@ -931,8 +931,9 @@ import FFmpegCBridge
             let eng = AVAudioEngine()
             let pNode = AVAudioPlayerNode()
             pNode.volume = 1.0
-            let vsNode = AVAudioUnitVarispeed()
+            let vsNode = AVAudioUnitTimePitch()
             vsNode.rate = Float(playbackRate)
+            vsNode.pitch = 0  // 음높이 고정 (rate만 변경)
             engine = eng
             player = pNode
             varispeedNode = vsNode
