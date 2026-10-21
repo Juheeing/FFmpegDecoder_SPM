@@ -515,9 +515,7 @@ import FFmpegCBridge
             if pkt.pointee.stream_index == vidx, let vCtx = pVCtx, let vF = vFrame {
                 if avcodec_send_packet(vCtx, pkt) >= 0,
                    avcodec_receive_frame(vCtx, vF) >= 0 {
-                    if aidx < 0, let vStream = pVStream {
-                        // 오디오가 없는 영상(타임랩스): 비디오 PTS로 직접 속도 제어
-                        // pause 중 큐에 쌓인 패킷을 resume 후 풀속도로 소진하면 시간이 점프하는 문제 방지
+                    if let vStream = pVStream {
                         getCurrentTime(vF, stream: vStream)
                         let videoPTS = vF.pointee.pts != kFFmpegNoPTSValue
                             ? vF.pointee.pts : vF.pointee.best_effort_timestamp
@@ -525,14 +523,24 @@ import FFmpegCBridge
                             let tb = vStream.pointee.time_base
                             let ptsSec = Double(videoPTS) * Double(tb.num) / Double(tb.den)
                             let now = CFAbsoluteTimeGetCurrent()
-                            if !firstAudioFrameSeen {
-                                firstAudioFrameSeen = true
-                                decodingStartWallTime = now
-                                decodingStartPTS = ptsSec
-                            } else {
-                                // playbackRate 반영: 0.5x → 2배 느리게
+                            if aidx < 0 {
+                                // 오디오 없는 영상(타임랩스): 비디오 PTS가 master clock
+                                if !firstAudioFrameSeen {
+                                    firstAudioFrameSeen = true
+                                    decodingStartWallTime = now
+                                    decodingStartPTS = ptsSec
+                                } else {
+                                    let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
+                                    if sleepSec > 0.001 && sleepSec < 2.0 {
+                                        usleep(UInt32(sleepSec * 1_000_000))
+                                    }
+                                }
+                            } else if firstAudioFrameSeen {
+                                // 오디오 있는 영상: 오디오 baseline으로 비디오 PTS throttle
+                                // fragmented MP4 등 chunk 단위 패킷 구조에서 비디오가 burst로
+                                // 몰려오는 경우 방지 (오디오만 끊기지 않고 비디오가 끊기는 현상)
                                 let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
-                                if sleepSec > 0.001 && sleepSec < 2.0 {
+                                if sleepSec > 0.001 && sleepSec < 1.0 {
                                     usleep(UInt32(sleepSec * 1_000_000))
                                 }
                             }
@@ -818,23 +826,32 @@ import FFmpegCBridge
     private func drawImage() {
         guard !decodingStopped, let vF = vFrame, pVCtx != nil else { return }
 
-        // Transfer hardware (VideoToolbox) frame to software if needed
-        var frameToProcess: UnsafeMutablePointer<AVFrame> = vF
-        var swFrameLocal: UnsafeMutablePointer<AVFrame>? = nil
+        // VideoToolbox: data[3]의 CVPixelBuffer를 직접 CIImage로 변환
+        // av_hwframe_transfer_data(GPU→CPU 5.5MB) + sws_scale(14MB) + Data 복사를 모두 생략
         if vF.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
-            guard let sf = av_frame_alloc() else { return }
-            swFrameLocal = sf
-            guard av_hwframe_transfer_data(sf, vF, 0) == 0 else { return }
-            frameToProcess = sf
-        }
-        defer {
-            var toFree = swFrameLocal
-            if toFree != nil { av_frame_free(&toFree) }
+            guard let rawPtr = vF.pointee.data.3 else { return }
+            // 다음 avcodec_receive_frame이 vFrame을 덮어쓰기 전에 main thread 블록이
+            // 실행될 보장이 없으므로 CVPixelBuffer를 명시적으로 retain
+            let retained = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(rawPtr)).retain()
+            DispatchQueue.main.async { [weak self] in
+                let pixelBuffer = retained.takeRetainedValue()
+                guard let self, !decodingStopped else { return }
+                var ci = CIImage(cvPixelBuffer: pixelBuffer)
+                if rotationDegrees == 90 || rotationDegrees == 270 {
+                    let radians: CGFloat = rotationDegrees == 90 ? -.pi / 2 : .pi / 2
+                    let rotated = ci.transformed(by: CGAffineTransform(rotationAngle: radians))
+                    ci = rotated.transformed(by: CGAffineTransform(translationX: -rotated.extent.minX,
+                                                                    y: -rotated.extent.minY))
+                }
+                delegate?.receivedDecodedCIImage(ci)
+            }
+            return
         }
 
-        let width = frameToProcess.pointee.width
-        let height = frameToProcess.pointee.height
-        let frameFmt = AVPixelFormat(rawValue: frameToProcess.pointee.format)
+        // Software decode: swscale → RGBA → CIImage
+        let width = vF.pointee.width
+        let height = vF.pointee.height
+        let frameFmt = AVPixelFormat(rawValue: vF.pointee.format)
 
         if swsCtx == nil {
             swsCtx = sws_getContext(
@@ -851,14 +868,13 @@ import FFmpegCBridge
             }
         }
 
-        // Extract frame data pointers from the fixed-size tuple
         var srcData = [UnsafePointer<UInt8>?](repeating: nil, count: 8)
-        withUnsafeBytes(of: frameToProcess.pointee.data) { raw in
+        withUnsafeBytes(of: vF.pointee.data) { raw in
             let ptrs = raw.bindMemory(to: UnsafePointer<UInt8>?.self)
             for i in 0..<min(8, ptrs.count) { srcData[i] = ptrs[i] }
         }
         var srcStride = [Int32](repeating: 0, count: 8)
-        withUnsafeBytes(of: frameToProcess.pointee.linesize) { raw in
+        withUnsafeBytes(of: vF.pointee.linesize) { raw in
             let sizes = raw.bindMemory(to: Int32.self)
             for i in 0..<min(8, sizes.count) { srcStride[i] = sizes[i] }
         }
