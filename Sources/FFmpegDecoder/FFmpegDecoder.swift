@@ -746,8 +746,8 @@ import FFmpegCBridge
         frameStartPTS = -1  // seek 후 타이밍 기준점 리셋
 
         let timestamp = Int64(seconds * Double(AV_TIME_BASE))
-        avcodec_flush_buffers(pVCtx)
-        avcodec_flush_buffers(pACtx)
+        if (pVCtx != nil) { avcodec_flush_buffers(pVCtx) }
+        if (pACtx != nil) { avcodec_flush_buffers(pACtx) }
 
         // readContextLock: readThread의 av_read_frame과 av_seek_frame이 동시에 실행되면
         // pFormatContext 내부 상태가 깨져 PPS/SPS 손실 → 여기서 직렬화
