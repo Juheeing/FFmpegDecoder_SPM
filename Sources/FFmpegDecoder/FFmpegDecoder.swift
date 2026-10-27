@@ -808,6 +808,9 @@ import FFmpegCBridge
                 self?.delegate?.receivedCurrentTime(currentTime, duration: totalDuration)
             }
         } else {
+            // 비디오가 있으면 오디오 PTS는 무시 — 두 스트림의 RTP 타임스탬프 기준이 달라
+            // 교차 호출 시 currentTime이 1↔2처럼 진동하는 현상 방지
+            if vidx >= 0 && stream.pointee.index != Int32(vidx) { return }
             guard frame.pointee.pkt_dts != 0 || frame.pointee.pts != 0 else { return }
             let pts = frame.pointee.pts == kFFmpegNoPTSValue
                 ? frame.pointee.pkt_dts
