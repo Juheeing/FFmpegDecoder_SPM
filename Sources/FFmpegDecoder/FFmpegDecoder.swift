@@ -92,6 +92,14 @@ import FFmpegCBridge
 
     // PTS-based frame timing for non-RTSP sources (file://, http://)
     private var sourceURL: String = ""
+    private var streamOptions: [String: String] = [:]
+    private var forceReadThreadRestart: Bool = false
+    // readThread가 packetQueue 꽉 차서 blocked된 시점 (CFAbsoluteTimeGetCurrent)
+    // seek 직전에 capturedQueueFullSince에 복사해 세션 사망 여부 판단에 사용
+    private var queueFullSince: TimeInterval = 0
+    private var capturedQueueFullSince: TimeInterval = 0
+    // seek 직전 eofReached 상태 — 서버 BYE/EOF로 세션이 이미 종료됐는지 판단
+    private var capturedEOF: Bool = false
     private var frameStartWallTime: Double = 0
     private var frameStartPTS: Double = -1
 
@@ -139,6 +147,7 @@ import FFmpegCBridge
         self.needLog = needLog
         self.needInterrupt = needInterrupt
         sourceURL = url
+        streamOptions = options
         frameStartPTS = -1
         frameStartWallTime = 0
         rtspPaused = false
@@ -371,7 +380,7 @@ import FFmpegCBridge
 
     // Read thread: pause 중에도 독립적으로 패킷 수신 지속 → decoder state 보존, IDR 불필요
     private func readThread() {
-        while !decodingStopped {
+        while !decodingStopped && !forceReadThreadRestart {
             guard let pkt = av_packet_alloc() else { break }
             readContextLock.lock()
             let ret = av_read_frame(pFormatContext, pkt)
@@ -387,11 +396,12 @@ import FFmpegCBridge
                     queueCondition.signal()
                     // seek이 발생하면 eofReached = false + signal로 깨어나 새 위치에서 재개
                     // stopDecoding이면 decodingStopped = true → 루프 탈출
-                    while eofReached && !decodingStopped {
+                    // forceReadThreadRestart이면 reconnect 중 → 루프 탈출
+                    while eofReached && !decodingStopped && !forceReadThreadRestart {
                         queueCondition.wait()
                     }
                     queueCondition.unlock()
-                    if !decodingStopped { continue }
+                    if !decodingStopped && !forceReadThreadRestart { continue }
                 } else {
                     log("FFmpeg## readThread error: \(ret)")
                 }
@@ -400,10 +410,14 @@ import FFmpegCBridge
 
             queueCondition.lock()
             // 큐가 꽉 차면 decode thread가 소비할 때까지 대기 (최대 5000패킷 ≈ 60초 버퍼)
-            while packetQueue.count >= 5000 && !decodingStopped {
+            if packetQueue.count >= 5000 && queueFullSince == 0 {
+                queueFullSince = CFAbsoluteTimeGetCurrent()
+            }
+            while packetQueue.count >= 5000 && !decodingStopped && !forceReadThreadRestart {
                 queueCondition.wait()
             }
-            if !decodingStopped {
+            queueFullSince = 0  // 큐에 여유 생김 → 세션 추적 초기화
+            if !decodingStopped && !forceReadThreadRestart {
                 packetQueue.append(pkt)
                 queueCondition.signal()
             } else {
@@ -457,6 +471,11 @@ import FFmpegCBridge
                     }
                     if isSeeking {
                         log("FFmpeg## readSeek")
+                        // 1st flush 전에 상태 캡처:
+                        //   queueFullSince: readThread가 signal 받으면 0으로 초기화됨
+                        //   eofReached: 서버 BYE/EOF로 세션이 이미 끊어진 경우
+                        capturedQueueFullSince = queueFullSince
+                        capturedEOF = eofReached
                         // 큐에 남은 패킷 전부 폐기 (1차)
                         for pkt in packetQueue {
                             var p: UnsafeMutablePointer<AVPacket>? = pkt
@@ -745,6 +764,37 @@ import FFmpegCBridge
         pendingSeekSeconds = seconds
         frameStartPTS = -1  // seek 후 타이밍 기준점 리셋
 
+        // RTSP recorded 스트림: 세션이 죽은 경우 reconnect 후 seek.
+        // av_seek_frame은 죽은 세션에서도 0을 리턴하지만, 이후 av_read_frame이 무한 hang되기 때문.
+        // 세션 사망 판단 조건 (OR):
+        //   1. 서버 BYE/EOF — 서버가 명시적으로 세션을 종료함
+        //   2. 큐가 40초 이상 꽉 차 있었음 — av_read_frame이 오래 멈춰 keepalive 끊김
+        if usePacketQueue && sourceURL.hasPrefix("rtsp") {
+            let wasEOF = capturedEOF
+            capturedEOF = false
+            let cqfs = capturedQueueFullSince
+            capturedQueueFullSince = 0
+            let queueBlockedDuration = cqfs > 0 ? CFAbsoluteTimeGetCurrent() - cqfs : 0
+            let sessionLikelyDead = wasEOF || queueBlockedDuration > 40.0
+            if sessionLikelyDead {
+                let reason = wasEOF ? "server BYE/EOF" : "queue blocked \(String(format: "%.1f", queueBlockedDuration))s"
+                log("FFmpeg## RTSP seek via reconnect (\(reason))")
+                let ret = reconnectAndSeek(seconds)
+                if ret >= 0 {
+                    hasEverSeeked = true
+                    DispatchQueue.main.sync { [weak self] in
+                        self?.delegate?.receivedSeekingState(true)
+                    }
+                } else {
+                    log("FFmpeg## RTSP reconnect+seek failed: \(ret)")
+                    if currentState != 7 { sendState(.error) }
+                    hasPendingSeek = false
+                }
+                return ret
+            }
+            log("FFmpeg## RTSP seek via av_seek_frame (queue blocked \(String(format: "%.1f", queueBlockedDuration))s)")
+        }
+
         let timestamp = Int64(seconds * Double(AV_TIME_BASE))
         if (pVCtx != nil) { avcodec_flush_buffers(pVCtx) }
         if (pACtx != nil) { avcodec_flush_buffers(pACtx) }
@@ -767,6 +817,100 @@ import FFmpegCBridge
                 self?.delegate?.receivedSeekingState(true)
             }
         }
+        return ret
+    }
+
+    @discardableResult
+    private func reconnectAndSeek(_ seconds: Double) -> Int32 {
+        guard !decodingStopped else { return -1 }
+        log("FFmpeg## reconnectAndSeek: \(String(format: "%.2f", seconds))s")
+
+        // 1. Force readThread to exit:
+        //    - Install interrupt callback on the existing context (needInterrupt=false일 때도)
+        //      so that stoppedFlag=true can interrupt a hanging av_read_frame on a dead RTSP conn.
+        //    - forceReadThreadRestart wakes condition-waiting readThread without touching decodingStopped.
+        pFormatContext?.pointee.interrupt_callback.callback = ffmpeg_interrupt_check
+        pFormatContext?.pointee.interrupt_callback.opaque = UnsafeMutableRawPointer(stoppedFlag)
+        stoppedFlag.pointee = true
+        queueCondition.lock()
+        forceReadThreadRestart = true
+        queueCondition.broadcast()
+        queueCondition.unlock()
+
+        // 2. Wait for readThread to fully exit before touching pFormatContext
+        readQueue.sync {}
+
+        stoppedFlag.pointee = false
+        forceReadThreadRestart = false
+
+        // 3. Clear remaining packets (may contain stale pre-reconnect data)
+        queueCondition.lock()
+        for pkt in packetQueue {
+            var p: UnsafeMutablePointer<AVPacket>? = pkt
+            av_packet_free(&p)
+        }
+        packetQueue.removeAll()
+        eofReached = false
+        queueCondition.unlock()
+
+        // 4. Close old context
+        readContextLock.lock()
+        avformat_close_input(&pFormatContext)
+        readContextLock.unlock()
+
+        // 5. Reopen connection with saved URL and options.
+        //    Always install interrupt callback on new context — needed for subsequent reconnects
+        //    and for stopDecoding to interrupt av_read_frame.
+        pFormatContext = avformat_alloc_context()
+        pFormatContext?.pointee.interrupt_callback.callback = ffmpeg_interrupt_check
+        pFormatContext?.pointee.interrupt_callback.opaque = UnsafeMutableRawPointer(stoppedFlag)
+
+        var opts: OpaquePointer? = nil
+        for (key, value) in streamOptions {
+            key.withCString { keyPtr in
+                value.withCString { valuePtr in
+                    _ = av_dict_set(&opts, keyPtr, valuePtr, 0)
+                }
+            }
+        }
+
+        var ret = sourceURL.withCString { avformat_open_input(&pFormatContext, $0, nil, &opts) }
+        av_dict_free(&opts)
+
+        if ret < 0 {
+            log("FFmpeg## reconnect: avformat_open_input failed: \(ret)")
+            return ret
+        }
+
+        // avformat_find_stream_info 생략:
+        //   RTSP는 avformat_open_input에서 SDP로 스트림 정보를 수신하므로 별도 프로빙 불필요.
+        //   find_stream_info는 미디어 패킷을 기다리므로 수십 초 hang 가능 → seek 응답성 파괴.
+        //   코덱 컨텍스트(pVCtx/pACtx)는 최초 openCodec에서 이미 설정됨 — 재사용.
+
+        // 6. Update stream references to new context (SDP에서 스트림 순서 동일)
+        if let ctx = pFormatContext {
+            if vidx >= 0, Int(vidx) < Int(ctx.pointee.nb_streams) {
+                pVStream = ctx.pointee.streams[Int(vidx)]
+            }
+            if aidx >= 0, Int(aidx) < Int(ctx.pointee.nb_streams) {
+                pAStream = ctx.pointee.streams[Int(aidx)]
+            }
+        }
+
+        // 7. Flush codec buffers and seek to target
+        if pVCtx != nil { avcodec_flush_buffers(pVCtx) }
+        if pACtx != nil { avcodec_flush_buffers(pACtx) }
+
+        let timestamp = Int64(seconds * Double(AV_TIME_BASE))
+        ret = av_seek_frame(pFormatContext, -1, timestamp,
+                            AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY)
+        log("FFmpeg## reconnectAndSeek av_seek_frame to \(String(format: "%.2f", seconds))s: \(ret)")
+
+        // 8. Restart readThread only on success
+        if ret >= 0 {
+            readQueue.async { [weak self] in self?.readThread() }
+        }
+
         return ret
     }
 
