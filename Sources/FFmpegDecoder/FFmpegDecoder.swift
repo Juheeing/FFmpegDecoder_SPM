@@ -154,6 +154,20 @@ import FFmpegCBridge
         firstAudioFrameSeen = false
         decodingStartWallTime = 0
         decodingStartPTS = 0
+        // 이전 세션의 seek 상태가 새 세션 시작 시 오작동하지 않도록 초기화.
+        // 영상 끝 무렵 seek()가 호출된 뒤 startStreaming()이 실행되면
+        // isSeeking=true가 남아 stale seekTarget으로 즉시 seek 시도하는 버그 방지.
+        isSeeking = false
+        seekTarget = 0
+        hasPendingSeek = false
+        hasEverSeeked = false
+        pendingSeekSeconds = 0
+        ptsOffset = 0
+        lastRescaledPTS = -1
+        lastRescaledAudioPTS = -1
+        capturedQueueFullSince = 0
+        capturedEOF = false
+        queueFullSince = 0
         let group = decodingGroup
         group.enter()
         decodingQueue.async { [weak self, group] in
@@ -607,6 +621,16 @@ import FFmpegCBridge
         // Read thread가 av_read_frame 중일 수 있으므로 완전히 종료될 때까지 대기.
         // clearResources()에서 pFormatContext를 해제하기 전에 반드시 read thread가 끝나야 함.
         readQueue.sync {}
+
+        // readThread 종료 후 큐에 남은 패킷 해제.
+        // decodingStopped로 루프가 중단되면 packetQueue가 비워지지 않은 채 탈출하므로
+        // 여기서 명시적으로 해제해야 함. readThread가 완전히 끝난 뒤라 락 불필요.
+        for pkt in packetQueue {
+            var p: UnsafeMutablePointer<AVPacket>? = pkt
+            av_packet_free(&p)
+        }
+        packetQueue.removeAll()
+
         clearResources()
     }
 
@@ -801,11 +825,36 @@ import FFmpegCBridge
 
         // readContextLock: readThread의 av_read_frame과 av_seek_frame이 동시에 실행되면
         // pFormatContext 내부 상태가 깨져 PPS/SPS 손실 → 여기서 직렬화
+        let lockWaitStart = CFAbsoluteTimeGetCurrent()
         readContextLock.lock()
+        let lockWaitDuration = CFAbsoluteTimeGetCurrent() - lockWaitStart
+
+        // RTSP: 락 대기 시간이 길면 readContextLock 대기 중 BYE로 세션이 죽은 것.
+        // av_seek_frame을 호출하면 성공(0)을 반환해도 이후 av_read_frame이 hang됨.
+        // 락 대기 자체가 세션 사망의 신호이므로 av_seek_frame 없이 즉시 reconnect.
+        if usePacketQueue && sourceURL.hasPrefix("rtsp") && lockWaitDuration > 1.5 {
+            readContextLock.unlock()
+            log("FFmpeg## RTSP readContextLock wait \(String(format: "%.2f", lockWaitDuration))s → session dead, reconnecting")
+            return reconnectAndSeek(seconds)
+        }
+
         let ret = av_seek_frame(pFormatContext, -1, timestamp,
                                 AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY)
         readContextLock.unlock()
         log("FFmpeg## av_seek_frame to \(String(format: "%.2f", seconds)) sec (ts: \(timestamp)): \(ret)")
+
+        // RTSP: 락 대기 시간은 짧았지만 av_seek_frame 실행 중 BYE가 도착한 경우.
+        // readThread가 eofReached를 세팅하기 전에 체크하는 race가 있으나,
+        // lockWait 체크가 주요 케이스를 커버하므로 보조 안전망으로 유지.
+        if usePacketQueue && sourceURL.hasPrefix("rtsp") && ret >= 0 {
+            queueCondition.lock()
+            let diedDuringSeek = eofReached
+            queueCondition.unlock()
+            if diedDuringSeek {
+                log("FFmpeg## RTSP session died during av_seek_frame → reconnecting")
+                return reconnectAndSeek(seconds)
+            }
+        }
 
         if ret < 0 {
             log("FFmpeg## Seek failed")
