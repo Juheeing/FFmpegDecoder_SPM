@@ -38,6 +38,8 @@ import FFmpegCBridge
     @objc public var player: AVAudioPlayerNode?
     /// 영상 회전 각도. 0(기본값), 90, 270만 유효.
     @objc public var rotationDegrees: Int = 0
+    /// true면 디코딩된 프레임을 센터 크롭하여 항상 16:9 비율로 전달.
+    @objc public var forceAspectRatio16by9: Bool = true
     
     private var varispeedNode: AVAudioUnitTimePitch?
     private var playbackRate: Double = 1.0
@@ -1047,6 +1049,7 @@ import FFmpegCBridge
                     ci = rotated.transformed(by: CGAffineTransform(translationX: -rotated.extent.minX,
                                                                     y: -rotated.extent.minY))
                 }
+                if forceAspectRatio16by9 { ci = stretchTo16by9(ci) }
                 delegate?.receivedDecodedCIImage(ci)
             }
             return
@@ -1111,8 +1114,18 @@ import FFmpegCBridge
                 ci = rotated.transformed(by: CGAffineTransform(translationX: -rotated.extent.minX,
                                                                 y: -rotated.extent.minY))
             }
+            if forceAspectRatio16by9 { ci = stretchTo16by9(ci) }
             delegate?.receivedDecodedCIImage(ci)
         }
+    }
+
+    private func stretchTo16by9(_ ci: CIImage) -> CIImage {
+        let extent = ci.extent
+        let targetRatio: CGFloat = 16.0 / 9.0
+        let currentRatio = extent.width / extent.height
+        guard abs(currentRatio - targetRatio) > 0.001 else { return ci }
+        let scaleY = (extent.width / targetRatio) / extent.height
+        return ci.transformed(by: CGAffineTransform(scaleX: 1.0, y: scaleY))
     }
 
     private func drawAudio() {
