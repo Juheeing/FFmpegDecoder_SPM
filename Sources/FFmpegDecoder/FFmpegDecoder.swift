@@ -608,7 +608,6 @@ import FFmpegCBridge
                                 }
                             }
                         }
-                        if let aStream = pAStream { getCurrentTime(aF, stream: aStream) }
                         drawAudio()
                     }
                 }
