@@ -974,18 +974,26 @@ import FFmpegCBridge
                 : frame.pointee.best_effort_timestamp
 
             let isAudioStream = stream.pointee.index == Int32(aidx)
+            // 비디오가 있으면 비디오 스트림이 authoritative — seek 후에도 두 스트림의
+            // PTS 기준이 달라 오디오가 hasPendingSeek을 먼저 소비하면 ptsOffset이 오염되고
+            // 교차 보고 시 currentTime이 진동하는 현상 발생
+            let isAuthoritative = vidx < 0 || !isAudioStream
             let currentTime: Int64
             if rawPts == kFFmpegNoPTSValue {
+                if !isAuthoritative { return }
                 let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
                 currentTime = lastPTS != -1 ? (lastPTS + ptsOffset) : 0
             } else {
                 let rescaled = rescaleQ(rawPts, stream.pointee.time_base,
                                         AVRational(num: 1, den: 1))
                 if hasPendingSeek {
-                    ptsOffset = Int64(pendingSeekSeconds) - rescaled
-                    hasPendingSeek = false
+                    if isAuthoritative {
+                        ptsOffset = Int64(pendingSeekSeconds) - rescaled
+                        hasPendingSeek = false
+                    }
                     if isAudioStream { lastRescaledAudioPTS = rescaled }
                     else { lastRescaledPTS = rescaled }
+                    if !isAuthoritative { return }
                 } else {
                     let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
                     if lastPTS != -1 && rescaled < lastPTS {
@@ -993,6 +1001,7 @@ import FFmpegCBridge
                     }
                     if isAudioStream { lastRescaledAudioPTS = rescaled }
                     else { lastRescaledPTS = rescaled }
+                    if !isAuthoritative { return }
                 }
                 currentTime = rescaled + ptsOffset
             }
