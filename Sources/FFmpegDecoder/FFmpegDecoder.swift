@@ -1,7 +1,6 @@
 import Foundation
 import AVFoundation
 import CoreImage
-import CoreGraphics
 import FFmpegHeaders
 import FFmpegCBridge
 
@@ -34,16 +33,25 @@ import FFmpegCBridge
     private static let version = "1.1.2"
 
     @objc public weak var delegate: (any DecoderDelegate)?
-    @objc public var engine: AVAudioEngine?
-    @objc public var player: AVAudioPlayerNode?
     /// 영상 회전 각도. 0(기본값), 90, 270만 유효.
     @objc public var rotationDegrees: Int = 0
-    
-    private var varispeedNode: AVAudioUnitTimePitch?
-    private var playbackRate: Double = 1.0
+
+    // Subsystem renderers / tracker
+    private let videoRenderer = VideoRenderer()
+    private let audioRenderer = AudioRenderer()
+    private let ptsTracker = PTSTracker()
+
+    // ObjC-compatible forwarding (기존 public API 유지)
+    @objc public var engine: AVAudioEngine? {
+        get { audioRenderer.engine }
+        set { audioRenderer.engine = newValue }
+    }
+    @objc public var player: AVAudioPlayerNode? {
+        get { audioRenderer.player }
+        set { audioRenderer.player = newValue }
+    }
 
     // FFmpeg C context pointers
-    private var swsCtx: OpaquePointer?
     private var pFormatContext: UnsafeMutablePointer<AVFormatContext>?
     private var pVCtx: UnsafeMutablePointer<AVCodecContext>?
     private var pACtx: UnsafeMutablePointer<AVCodecContext>?
@@ -53,10 +61,6 @@ import FFmpegCBridge
     private var vFrame: UnsafeMutablePointer<AVFrame>?
     private var aFrame: UnsafeMutablePointer<AVFrame>?
     private var outputFrameSize: CGSize = .zero
-
-    // Pixel format buffers
-    private var dst_data = [UnsafeMutablePointer<UInt8>?](repeating: nil, count: 4)
-    private var dst_linesize = [Int32](repeating: 0, count: 4)
 
     private var vidx: Int32 = -1
     private var aidx: Int32 = -1
@@ -71,9 +75,6 @@ import FFmpegCBridge
     private var isPlayingInternal = true
     private var isSeeking = false
     private var seekTarget: Double = 0
-    private var hasPendingSeek = false
-    private var hasEverSeeked = false
-    private var pendingSeekSeconds: Double = 0
     private var needLog = false
     private var needInterrupt = false
     private let queueCondition = NSCondition()
@@ -82,26 +83,17 @@ import FFmpegCBridge
     private let readContextLock = NSLock()
     private var eofReached = false
     private var usePacketQueue = false
-    private var firstAudioFrameSeen = false
-    private var decodingStartWallTime: Double = 0
-    private var decodingStartPTS: Double = 0
-    private var lastRescaledPTS: Int64 = -1
-    private var lastRescaledAudioPTS: Int64 = -1
-    private var ptsOffset: Int64 = 0
     private var currentState: PlayerState = .initialized
 
-    // PTS-based frame timing for non-RTSP sources (file://, http://)
+    // Source info
     private var sourceURL: String = ""
     private var streamOptions: [String: String] = [:]
     private var forceReadThreadRestart: Bool = false
-    // readThread가 packetQueue 꽉 차서 blocked된 시점 (CFAbsoluteTimeGetCurrent)
-    // seek 직전에 capturedQueueFullSince에 복사해 세션 사망 여부 판단에 사용
+    // readThread가 packetQueue 꽉 차서 blocked된 시점
     private var queueFullSince: TimeInterval = 0
     private var capturedQueueFullSince: TimeInterval = 0
     // seek 직전 eofReached 상태 — 서버 BYE/EOF로 세션이 이미 종료됐는지 판단
     private var capturedEOF: Bool = false
-    private var frameStartWallTime: Double = 0
-    private var frameStartPTS: Double = -1
 
     // RTSP PAUSE/PLAY 중복 전송 방지
     private var rtspPaused = false
@@ -148,26 +140,16 @@ import FFmpegCBridge
         self.needInterrupt = needInterrupt
         sourceURL = url
         streamOptions = options
-        frameStartPTS = -1
-        frameStartWallTime = 0
         rtspPaused = false
-        firstAudioFrameSeen = false
-        decodingStartWallTime = 0
-        decodingStartPTS = 0
         // 이전 세션의 seek 상태가 새 세션 시작 시 오작동하지 않도록 초기화.
         // 영상 끝 무렵 seek()가 호출된 뒤 startStreaming()이 실행되면
         // isSeeking=true가 남아 stale seekTarget으로 즉시 seek 시도하는 버그 방지.
         isSeeking = false
         seekTarget = 0
-        hasPendingSeek = false
-        hasEverSeeked = false
-        pendingSeekSeconds = 0
-        ptsOffset = 0
-        lastRescaledPTS = -1
-        lastRescaledAudioPTS = -1
         capturedQueueFullSince = 0
         capturedEOF = false
         queueFullSince = 0
+        ptsTracker.reset()
         let group = decodingGroup
         group.enter()
         decodingQueue.async { [weak self, group] in
@@ -214,12 +196,9 @@ import FFmpegCBridge
     }
 
     @objc public func setPlaybackRate(_ rate: Double) {
-        varispeedNode?.rate = Float(rate)
+        audioRenderer.setPlaybackRate(rate)
         decodingQueue.async { [weak self] in
-            self?.playbackRate = rate
-            self?.frameStartPTS = -1       // decodingOriginal용 throttleVideo baseline 리셋
-            self?.firstAudioFrameSeen = false  // decodingWithQueue A/V sync baseline 리셋
-            self?.lastRescaledAudioPTS = -1
+            self?.ptsTracker.resetForRateChange()
         }
     }
 
@@ -503,7 +482,7 @@ import FFmpegCBridge
 
                         // readSeek 내부: readContextLock으로 av_seek_frame과 av_read_frame을 직렬화
                         readSeek(target)
-                        firstAudioFrameSeen = false
+                        ptsTracker.resetAVSyncBaseline()
 
                         // read thread가 seek 전 마지막으로 읽은 old-position 패킷을
                         // queueCondition 경합 타이밍에 따라 큐에 넣었을 수 있으므로 2차 플러시
@@ -531,7 +510,7 @@ import FFmpegCBridge
             // pause → resume 전환: A/V sync 재보정
             if !isPlayingInternal {
                 isPlayingInternal = true
-                if wasPaused { firstAudioFrameSeen = false }
+                if wasPaused { ptsTracker.resetAVSyncBaseline() }
                 if player != nil && player?.isPlaying != true { player?.play() }
                 if currentState != .bufferFinished { sendState(.bufferFinished) }
                 if currentState != .readyToPlay { sendState(.readyToPlay) }
@@ -550,38 +529,43 @@ import FFmpegCBridge
             if pkt.pointee.stream_index == vidx, let vCtx = pVCtx, let vF = vFrame {
                 if avcodec_send_packet(vCtx, pkt) >= 0,
                    avcodec_receive_frame(vCtx, vF) >= 0 {
-                    if let vStream = pVStream {
-                        getCurrentTime(vF, stream: vStream)
+                    if let vStream = pVStream, let ctx = pFormatContext {
+                        if let (time, dur) = ptsTracker.currentTime(frame: vF, stream: vStream,
+                                                                     vidx: vidx, aidx: aidx,
+                                                                     formatContext: ctx) {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.delegate?.receivedCurrentTime(time, duration: dur)
+                            }
+                        }
                         let videoPTS = vF.pointee.pts != kFFmpegNoPTSValue
                             ? vF.pointee.pts : vF.pointee.best_effort_timestamp
                         if videoPTS != kFFmpegNoPTSValue {
                             let tb = vStream.pointee.time_base
                             let ptsSec = Double(videoPTS) * Double(tb.num) / Double(tb.den)
-                            let now = CFAbsoluteTimeGetCurrent()
                             if aidx < 0 {
                                 // 오디오 없는 영상(타임랩스): 비디오 PTS가 master clock
-                                if !firstAudioFrameSeen {
-                                    firstAudioFrameSeen = true
-                                    decodingStartWallTime = now
-                                    decodingStartPTS = ptsSec
-                                } else {
-                                    let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
-                                    if sleepSec > 0.001 && sleepSec < 2.0 {
-                                        usleep(UInt32(sleepSec * 1_000_000))
-                                    }
+                                let sleepSec = ptsTracker.avSyncDelay(ptsSec: ptsSec,
+                                                                       playbackRate: audioRenderer.playbackRate)
+                                if sleepSec > 0.001 && sleepSec < 2.0 {
+                                    usleep(UInt32(sleepSec * 1_000_000))
                                 }
-                            } else if firstAudioFrameSeen {
+                            } else if ptsTracker.firstAudioFrameSeen {
                                 // 오디오 있는 영상: 오디오 baseline으로 비디오 PTS throttle
                                 // fragmented MP4 등 chunk 단위 패킷 구조에서 비디오가 burst로
                                 // 몰려오는 경우 방지 (오디오만 끊기지 않고 비디오가 끊기는 현상)
-                                let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
+                                let sleepSec = ptsTracker.avSyncDelay(ptsSec: ptsSec,
+                                                                       playbackRate: audioRenderer.playbackRate)
                                 if sleepSec > 0.001 && sleepSec < 1.0 {
                                     usleep(UInt32(sleepSec * 1_000_000))
                                 }
                             }
                         }
                     }
-                    drawImage()
+                    videoRenderer.render(frame: vF, outputSize: outputFrameSize,
+                                         rotationDegrees: rotationDegrees) { [weak self] ci in
+                        guard let self, !decodingStopped else { return }
+                        delegate?.receivedDecodedCIImage(ci)
+                    }
                 }
             }
 
@@ -589,26 +573,22 @@ import FFmpegCBridge
                 if avcodec_send_packet(aCtx, pkt) >= 0 {
                     while avcodec_receive_frame(aCtx, aF) == 0 {
                         // AV sync: audio PTS 기반으로 decode loop 속도 제어
+                        // playbackRate 반영: varispeed가 0.5x로 오디오를 느리게 재생하면
+                        // 디코더도 0.5x 속도로 실행해야 video와 sync가 맞음
                         let syncPTS = aF.pointee.pts != kFFmpegNoPTSValue
                             ? aF.pointee.pts : aF.pointee.best_effort_timestamp
                         if syncPTS != kFFmpegNoPTSValue, let aStream = pAStream {
                             let tb = aStream.pointee.time_base
                             let ptsSec = Double(syncPTS) * Double(tb.num) / Double(tb.den)
-                            let now = CFAbsoluteTimeGetCurrent()
-                            if !firstAudioFrameSeen {
-                                firstAudioFrameSeen = true
-                                decodingStartWallTime = now
-                                decodingStartPTS = ptsSec
-                            } else {
-                                // playbackRate 반영: varispeed가 0.5x로 오디오를 느리게 재생하면
-                                // 디코더도 0.5x 속도로 실행해야 video와 sync가 맞음
-                                let sleepSec = (ptsSec - decodingStartPTS) / playbackRate - (now - decodingStartWallTime)
-                                if sleepSec > 0.001 && sleepSec < 1.0 {
-                                    usleep(UInt32(sleepSec * 1_000_000))
-                                }
+                            let sleepSec = ptsTracker.avSyncDelay(ptsSec: ptsSec,
+                                                                   playbackRate: audioRenderer.playbackRate)
+                            if sleepSec > 0.001 && sleepSec < 1.0 {
+                                usleep(UInt32(sleepSec * 1_000_000))
                             }
                         }
-                        drawAudio()
+                        if !decodingStopped {
+                            audioRenderer.render(frame: aF, codec: aCtx, log: { [weak self] in self?.log($0) })
+                        }
                     }
                 }
             }
@@ -694,7 +674,7 @@ import FFmpegCBridge
                     _ = readPlay()
                     if currentState != .readyToPlay { sendState(.readyToPlay) }
                     avcodec_flush_buffers(pVCtx)
-                    frameStartPTS = -1
+                    ptsTracker.resetThrottleBaseline()
                 }
 
                 guard let pkt = packet else { continue }
@@ -702,17 +682,32 @@ import FFmpegCBridge
                 if pkt.pointee.stream_index == vidx, let vCtx = pVCtx, let vF = vFrame {
                     if avcodec_send_packet(vCtx, pkt) >= 0,
                        avcodec_receive_frame(vCtx, vF) >= 0 {
-                        if let vStream = pVStream {
-                            getCurrentTime(vF, stream: vStream)
-                            throttleVideo(frame: vF, stream: vStream)
+                        if let vStream = pVStream, let ctx = pFormatContext {
+                            if let (time, dur) = ptsTracker.currentTime(frame: vF, stream: vStream,
+                                                                         vidx: vidx, aidx: aidx,
+                                                                         formatContext: ctx) {
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.delegate?.receivedCurrentTime(time, duration: dur)
+                                }
+                            }
+                            let delay = ptsTracker.throttleDelay(frame: vF, stream: vStream,
+                                                                  isRTSP: sourceURL.hasPrefix("rtsp"),
+                                                                  playbackRate: audioRenderer.playbackRate)
+                            if delay > 0.001 { usleep(UInt32(min(delay, 1.0) * 1_000_000)) }
                         }
-                        drawImage()
+                        videoRenderer.render(frame: vF, outputSize: outputFrameSize,
+                                             rotationDegrees: rotationDegrees) { [weak self] ci in
+                            guard let self, !decodingStopped else { return }
+                            delegate?.receivedDecodedCIImage(ci)
+                        }
                     }
                 }
                 if pkt.pointee.stream_index == aidx, let aCtx = pACtx, let aF = aFrame {
                     if avcodec_send_packet(aCtx, pkt) >= 0 {
                         while avcodec_receive_frame(aCtx, aF) == 0 {
-                            drawAudio()
+                            if !decodingStopped {
+                                audioRenderer.render(frame: aF, codec: aCtx, log: { [weak self] in self?.log($0) })
+                            }
                         }
                     }
                 }
@@ -780,12 +775,7 @@ import FFmpegCBridge
             return -1
         }
 
-        lastRescaledPTS = -1
-        lastRescaledAudioPTS = -1
-        ptsOffset = 0
-        hasPendingSeek = true
-        pendingSeekSeconds = seconds
-        frameStartPTS = -1  // seek 후 타이밍 기준점 리셋
+        ptsTracker.prepareForSeek(seconds: seconds)
 
         // RTSP recorded 스트림: 세션이 죽은 경우 reconnect 후 seek.
         // av_seek_frame은 죽은 세션에서도 0을 리턴하지만, 이후 av_read_frame이 무한 hang되기 때문.
@@ -804,14 +794,14 @@ import FFmpegCBridge
                 log("FFmpeg## RTSP seek via reconnect (\(reason))")
                 let ret = reconnectAndSeek(seconds)
                 if ret >= 0 {
-                    hasEverSeeked = true
+                    ptsTracker.markSeeked()
                     DispatchQueue.main.sync { [weak self] in
                         self?.delegate?.receivedSeekingState(true)
                     }
                 } else {
                     log("FFmpeg## RTSP reconnect+seek failed: \(ret)")
                     if currentState != .error { sendState(.error) }
-                    hasPendingSeek = false
+                    ptsTracker.cancelPendingSeek()
                 }
                 return ret
             }
@@ -858,9 +848,9 @@ import FFmpegCBridge
         if ret < 0 {
             log("FFmpeg## Seek failed")
             if currentState != .error { sendState(.error) }
-            hasPendingSeek = false
+            ptsTracker.cancelPendingSeek()
         } else {
-            hasEverSeeked = true
+            ptsTracker.markSeeked()
             DispatchQueue.main.sync { [weak self] in
                 self?.delegate?.receivedSeekingState(true)
             }
@@ -962,305 +952,6 @@ import FFmpegCBridge
         return ret
     }
 
-    // MARK: - Private: Time / Video / Audio
-
-    private func getCurrentTime(_ frame: UnsafeMutablePointer<AVFrame>,
-                                 stream: UnsafeMutablePointer<AVStream>) {
-        if hasEverSeeked {
-            let totalDuration = (pFormatContext?.pointee.duration ?? 0) / Int64(AV_TIME_BASE)
-            let rawPts = frame.pointee.pts != kFFmpegNoPTSValue
-                ? frame.pointee.pts
-                : frame.pointee.best_effort_timestamp
-
-            let isAudioStream = stream.pointee.index == Int32(aidx)
-            // 비디오가 있으면 비디오 스트림이 authoritative — seek 후에도 두 스트림의
-            // PTS 기준이 달라 오디오가 hasPendingSeek을 먼저 소비하면 ptsOffset이 오염되고
-            // 교차 보고 시 currentTime이 진동하는 현상 발생
-            let isAuthoritative = vidx < 0 || !isAudioStream
-            let currentTime: Int64
-            if rawPts == kFFmpegNoPTSValue {
-                if !isAuthoritative { return }
-                let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
-                currentTime = lastPTS != -1 ? (lastPTS + ptsOffset) : 0
-            } else {
-                let rescaled = rescaleQ(rawPts, stream.pointee.time_base,
-                                        AVRational(num: 1, den: 1))
-                if hasPendingSeek {
-                    if isAuthoritative {
-                        ptsOffset = Int64(pendingSeekSeconds) - rescaled
-                        hasPendingSeek = false
-                    }
-                    if isAudioStream { lastRescaledAudioPTS = rescaled }
-                    else { lastRescaledPTS = rescaled }
-                    if !isAuthoritative { return }
-                } else {
-                    let lastPTS = isAudioStream ? lastRescaledAudioPTS : lastRescaledPTS
-                    if lastPTS != -1 && rescaled < lastPTS {
-                        ptsOffset += lastPTS
-                    }
-                    if isAudioStream { lastRescaledAudioPTS = rescaled }
-                    else { lastRescaledPTS = rescaled }
-                    if !isAuthoritative { return }
-                }
-                currentTime = rescaled + ptsOffset
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                self?.delegate?.receivedCurrentTime(currentTime, duration: totalDuration)
-            }
-        } else {
-            // 비디오가 있으면 오디오 PTS는 무시 — 두 스트림의 RTP 타임스탬프 기준이 달라
-            // 교차 호출 시 currentTime이 1↔2처럼 진동하는 현상 방지
-            if vidx >= 0 && stream.pointee.index != Int32(vidx) { return }
-            guard frame.pointee.pkt_dts != 0 || frame.pointee.pts != 0 else { return }
-            let pts = frame.pointee.pts == kFFmpegNoPTSValue
-                ? frame.pointee.pkt_dts
-                : frame.pointee.pts
-            guard pts != kFFmpegNoPTSValue else { return }
-
-            var currentTime = rescaleQ(pts, stream.pointee.time_base,
-                                       AVRational(num: 1, den: 1000))
-            var duration: Int64 = 0
-            if let ctx = pFormatContext, ctx.pointee.duration > 0 {
-                duration = rescaleQ(ctx.pointee.duration,
-                                    AVRational(num: 1, den: Int32(AV_TIME_BASE)),
-                                    AVRational(num: 1, den: 1000))
-            }
-            currentTime /= 1000
-            duration /= 1000
-
-            DispatchQueue.main.async { [weak self] in
-                self?.delegate?.receivedCurrentTime(currentTime, duration: duration)
-            }
-        }
-    }
-
-    private func drawImage() {
-        guard !decodingStopped, let vF = vFrame, pVCtx != nil else { return }
-
-        // VideoToolbox: data[3]의 CVPixelBuffer를 직접 CIImage로 변환
-        // av_hwframe_transfer_data(GPU→CPU 5.5MB) + sws_scale(14MB) + Data 복사를 모두 생략
-        if vF.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
-            guard let rawPtr = vF.pointee.data.3 else { return }
-            // 다음 avcodec_receive_frame이 vFrame을 덮어쓰기 전에 main thread 블록이
-            // 실행될 보장이 없으므로 CVPixelBuffer를 명시적으로 retain
-            let retained = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(rawPtr)).retain()
-            DispatchQueue.main.async { [weak self] in
-                let pixelBuffer = retained.takeRetainedValue()
-                guard let self, !decodingStopped else { return }
-                var ci = CIImage(cvPixelBuffer: pixelBuffer)
-                if rotationDegrees == 90 || rotationDegrees == 270 {
-                    let radians: CGFloat = rotationDegrees == 90 ? -.pi / 2 : .pi / 2
-                    let rotated = ci.transformed(by: CGAffineTransform(rotationAngle: radians))
-                    ci = rotated.transformed(by: CGAffineTransform(translationX: -rotated.extent.minX,
-                                                                    y: -rotated.extent.minY))
-                }
-                delegate?.receivedDecodedCIImage(ci)
-            }
-            return
-        }
-
-        // Software decode: swscale → RGBA → CIImage
-        let width = vF.pointee.width
-        let height = vF.pointee.height
-        let frameFmt = AVPixelFormat(rawValue: vF.pointee.format)
-
-        if swsCtx == nil {
-            swsCtx = sws_getContext(
-                width, height, frameFmt,
-                Int32(outputFrameSize.width), Int32(outputFrameSize.height),
-                AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, nil, nil, nil
-            )
-            dst_data.withUnsafeMutableBufferPointer { dataBuf in
-                dst_linesize.withUnsafeMutableBufferPointer { sizeBuf in
-                    _ = av_image_alloc(dataBuf.baseAddress, sizeBuf.baseAddress,
-                                       Int32(outputFrameSize.width), Int32(outputFrameSize.height),
-                                       AV_PIX_FMT_RGBA, 1)
-                }
-            }
-        }
-
-        var srcData = [UnsafePointer<UInt8>?](repeating: nil, count: 8)
-        withUnsafeBytes(of: vF.pointee.data) { raw in
-            let ptrs = raw.bindMemory(to: UnsafePointer<UInt8>?.self)
-            for i in 0..<min(8, ptrs.count) { srcData[i] = ptrs[i] }
-        }
-        var srcStride = [Int32](repeating: 0, count: 8)
-        withUnsafeBytes(of: vF.pointee.linesize) { raw in
-            let sizes = raw.bindMemory(to: Int32.self)
-            for i in 0..<min(8, sizes.count) { srcStride[i] = sizes[i] }
-        }
-
-        srcData.withUnsafeBufferPointer { srcBuf in
-            srcStride.withUnsafeBufferPointer { strideBuf in
-                dst_data.withUnsafeBufferPointer { dstBuf in
-                    dst_linesize.withUnsafeBufferPointer { dstStrideBuf in
-                        _ = sws_scale(swsCtx, srcBuf.baseAddress, strideBuf.baseAddress,
-                                      0, height, dstBuf.baseAddress, dstStrideBuf.baseAddress)
-                    }
-                }
-            }
-        }
-
-        guard let firstPtr = dst_data[0] else { return }
-        let linesize = dst_linesize[0]
-        let imageData = Data(bytes: firstPtr, count: Int(linesize) * Int(height))
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !decodingStopped else { return }
-            var ci = CIImage(bitmapData: imageData,
-                             bytesPerRow: Int(linesize),
-                             size: CGSize(width: Int(width), height: Int(height)),
-                             format: .RGBA8,
-                             colorSpace: CGColorSpaceCreateDeviceRGB())
-            if rotationDegrees == 90 || rotationDegrees == 270 {
-                let radians: CGFloat = rotationDegrees == 90 ? -.pi / 2 : .pi / 2
-                let rotated = ci.transformed(by: CGAffineTransform(rotationAngle: radians))
-                ci = rotated.transformed(by: CGAffineTransform(translationX: -rotated.extent.minX,
-                                                                y: -rotated.extent.minY))
-            }
-            delegate?.receivedDecodedCIImage(ci)
-        }
-    }
-
-    private func drawAudio() {
-        guard !decodingStopped, let aF = aFrame, let aCtx = pACtx else { return }
-
-        let sampleFmt = aCtx.pointee.sample_fmt
-        let nbSamples = Int(aF.pointee.nb_samples)
-        let nbChannels = Int(aCtx.pointee.ch_layout.nb_channels)
-        let sampleRate = Double(aF.pointee.sample_rate)
-
-        guard nbSamples > 0, nbChannels > 0 else { return }
-
-        let channelLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Stereo)!
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                   sampleRate: sampleRate,
-                                   interleaved: false,
-                                   channelLayout: channelLayout)
-
-        if engine == nil || engine?.isRunning != true {
-            let eng = AVAudioEngine()
-            let pNode = AVAudioPlayerNode()
-            pNode.volume = 1.0
-            let vsNode = AVAudioUnitTimePitch()
-            vsNode.rate = Float(playbackRate)
-            vsNode.pitch = 0  // 음높이 고정 (rate만 변경)
-            engine = eng
-            player = pNode
-            varispeedNode = vsNode
-            eng.attach(pNode)
-            eng.attach(vsNode)
-            eng.connect(pNode, to: vsNode, format: format)
-            eng.connect(vsNode, to: eng.mainMixerNode, format: format)
-            eng.prepare()
-            do {
-                try eng.start()
-            } catch {
-                log("FFmpeg## AVAudioEngine start failed: \(error)")
-                engine = nil
-                player = nil
-                return
-            }
-            pNode.play()
-        } else if player?.isPlaying != true {
-            player?.play()
-        }
-
-        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format,
-                                               frameCapacity: AVAudioFrameCount(nbSamples))
-        else { return }
-        pcmBuffer.frameLength = AVAudioFrameCount(nbSamples)
-        guard let outChannels = pcmBuffer.floatChannelData else { return }
-
-        // Extract per-plane data pointers from AVFrame's fixed-size tuple
-        var srcPlanes = [UnsafeMutablePointer<UInt8>?](repeating: nil, count: 8)
-        withUnsafeBytes(of: aF.pointee.data) { raw in
-            let ptrs = raw.bindMemory(to: UnsafeMutablePointer<UInt8>?.self)
-            for i in 0..<min(8, ptrs.count) { srcPlanes[i] = ptrs[i] }
-        }
-
-        let isPlanar = av_sample_fmt_is_planar(sampleFmt) != 0
-
-        // Fill stereo output; mono input is duplicated to both channels
-        for outCh in 0..<2 {
-            let srcCh = min(outCh, nbChannels - 1)
-            let planeIdx = isPlanar ? srcCh : 0
-            guard let plane = srcPlanes[planeIdx] else { continue }
-
-            switch sampleFmt {
-            case AV_SAMPLE_FMT_FLTP:
-                plane.withMemoryRebound(to: Float.self, capacity: nbSamples) { src in
-                    outChannels[outCh].update(from: src, count: nbSamples)
-                }
-            case AV_SAMPLE_FMT_S16P:
-                plane.withMemoryRebound(to: Int16.self, capacity: nbSamples) { src in
-                    for i in 0..<nbSamples { outChannels[outCh][i] = Float(src[i]) / 32768.0 }
-                }
-            case AV_SAMPLE_FMT_FLT:
-                plane.withMemoryRebound(to: Float.self, capacity: nbSamples * nbChannels) { src in
-                    for i in 0..<nbSamples { outChannels[outCh][i] = src[i * nbChannels + srcCh] }
-                }
-            case AV_SAMPLE_FMT_S16:
-                plane.withMemoryRebound(to: Int16.self, capacity: nbSamples * nbChannels) { src in
-                    for i in 0..<nbSamples { outChannels[outCh][i] = Float(src[i * nbChannels + srcCh]) / 32768.0 }
-                }
-            case AV_SAMPLE_FMT_S32P:
-                plane.withMemoryRebound(to: Int32.self, capacity: nbSamples) { src in
-                    for i in 0..<nbSamples { outChannels[outCh][i] = Float(src[i]) / 2147483648.0 }
-                }
-            case AV_SAMPLE_FMT_S32:
-                plane.withMemoryRebound(to: Int32.self, capacity: nbSamples * nbChannels) { src in
-                    for i in 0..<nbSamples { outChannels[outCh][i] = Float(src[i * nbChannels + srcCh]) / 2147483648.0 }
-                }
-            default:
-                log("FFmpeg## Unsupported audio sample format: \(sampleFmt.rawValue)")
-                return
-            }
-        }
-
-        player?.scheduleBuffer(pcmBuffer, completionHandler: nil)
-    }
-
-    // MARK: - Private: PTS-based frame timing
-
-    // RTSP 스트림은 네트워크 자체가 패킷 속도를 제한하므로 추가 조절 불필요.
-    // file:// / http:// 는 av_read_frame이 즉시 리턴하기 때문에 PTS를 보고 슬립해야 함.
-    private func throttleVideo(frame: UnsafeMutablePointer<AVFrame>,
-                                stream: UnsafeMutablePointer<AVStream>) {
-        guard !sourceURL.hasPrefix("rtsp") else { return }
-
-        let pts = frame.pointee.best_effort_timestamp != kFFmpegNoPTSValue
-            ? frame.pointee.best_effort_timestamp
-            : frame.pointee.pts
-        guard pts != kFFmpegNoPTSValue, pts > 0 else { return }
-
-        let timeBaseD = Double(stream.pointee.time_base.num) / Double(stream.pointee.time_base.den)
-        let ptsSeconds = Double(pts) * timeBaseD
-
-        if frameStartPTS < 0 {
-            frameStartWallTime = CFAbsoluteTimeGetCurrent()
-            frameStartPTS = ptsSeconds
-            return
-        }
-
-        let elapsed = ptsSeconds - frameStartPTS
-        let targetWall = frameStartWallTime + elapsed / playbackRate
-        let now = CFAbsoluteTimeGetCurrent()
-        let sleepSec = targetWall - now
-        if sleepSec > 0.001 {
-            usleep(UInt32(min(sleepSec, 1.0) * 1_000_000))
-        }
-    }
-
-    // MARK: - Private: av_rescale_q equivalent using av_rescale_rnd (avoids static inline)
-
-    private func rescaleQ(_ a: Int64, _ bq: AVRational, _ cq: AVRational) -> Int64 {
-        let num = Int64(bq.num) * Int64(cq.den)
-        let den = Int64(bq.den) * Int64(cq.num)
-        return av_rescale_rnd(a, num, den, AV_ROUND_NEAR_INF)
-    }
-
     // MARK: - Private: Cleanup
 
     private func clearResources() {
@@ -1271,11 +962,8 @@ import FFmpegCBridge
         if pVCtx != nil { avcodec_close(pVCtx); avcodec_free_context(&pVCtx) }
         if pACtx != nil { avcodec_close(pACtx); avcodec_free_context(&pACtx) }
         avformat_close_input(&pFormatContext)
-        if let ctx = swsCtx { sws_freeContext(ctx); swsCtx = nil }
-        if let ptr = dst_data[0] { av_free(UnsafeMutableRawPointer(ptr)); dst_data[0] = nil }
-        if engine?.isRunning == true { engine?.stop() }
-        if player?.isPlaying == true { player?.stop() }
-        varispeedNode = nil
+        videoRenderer.freeResources()
+        audioRenderer.freeResources()
         ffmpeg_remove_log_callback()
     }
 
