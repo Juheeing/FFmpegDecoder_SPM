@@ -88,7 +88,7 @@ import FFmpegCBridge
     private var lastRescaledPTS: Int64 = -1
     private var lastRescaledAudioPTS: Int64 = -1
     private var ptsOffset: Int64 = 0
-    private var currentState: Int = 0
+    private var currentState: PlayerState = .initialized
 
     // PTS-based frame timing for non-RTSP sources (file://, http://)
     private var sourceURL: String = ""
@@ -180,7 +180,7 @@ import FFmpegCBridge
         log("FFmpeg## stopDecoding")
         stoppedFlag.pointee = true
         queueCondition.lock()
-        let shouldNotify = !decodingStopped && currentState != 0
+        let shouldNotify = !decodingStopped && currentState != .initialized
         decodingStopped = true
         queueCondition.broadcast()
         queueCondition.unlock()
@@ -260,7 +260,7 @@ import FFmpegCBridge
         log("FFmpeg## SPM Version: \(FFmpegDecoder.version)")
         log("FFmpeg## openFile: \(url)")
 
-        if currentState != 0 { sendState(.stop) }
+        if currentState != .initialized { sendState(.stop) }
         ffmpeg_setup_log_callback()
         av_log_set_level(AV_LOG_DEBUG)
         avformat_network_init()
@@ -285,7 +285,7 @@ import FFmpegCBridge
         if ret != 0 {
             log("FFmpeg## File Open Failed")
             stopDecoding()
-            if currentState != 7 { sendState(.error) }
+            if currentState != .error { sendState(.error) }
             return
         }
 
@@ -337,14 +337,14 @@ import FFmpegCBridge
         if vidx >= 0 {
             pVStream = pFormatContext?.pointee.streams[Int(vidx)]
             guard let pVPara = pVStream?.pointee.codecpar else {
-                if currentState != 7 { sendState(.error) }
+                if currentState != .error { sendState(.error) }
                 return
             }
             log("FFmpeg## 비디오 codec_id: \(pVPara.pointee.codec_id.rawValue) (\(String(cString: avcodec_get_name(pVPara.pointee.codec_id))))")
 
             guard let vCodec = avcodec_find_decoder(pVPara.pointee.codec_id) else {
                 log("FFmpeg## 비디오 코덱을 찾을 수 없습니다. codec_id = \(pVPara.pointee.codec_id.rawValue)")
-                if currentState != 7 { sendState(.error) }
+                if currentState != .error { sendState(.error) }
                 return
             }
             pVCtx = avcodec_alloc_context3(vCodec)
@@ -363,14 +363,14 @@ import FFmpegCBridge
         if aidx >= 0 {
             pAStream = pFormatContext?.pointee.streams[Int(aidx)]
             guard let pAPara = pAStream?.pointee.codecpar else {
-                if currentState != 7 { sendState(.error) }
+                if currentState != .error { sendState(.error) }
                 return
             }
             log("FFmpeg## 오디오 codec_id: \(pAPara.pointee.codec_id.rawValue) (\(String(cString: avcodec_get_name(pAPara.pointee.codec_id))))")
 
             guard let aCodec = avcodec_find_decoder(pAPara.pointee.codec_id) else {
                 log("FFmpeg## 오디오 코덱을 찾을 수 없습니다. codec_id = \(pAPara.pointee.codec_id.rawValue)")
-                if currentState != 7 { sendState(.error) }
+                if currentState != .error { sendState(.error) }
                 return
             }
             pACtx = avcodec_alloc_context3(aCodec)
@@ -448,7 +448,7 @@ import FFmpegCBridge
     }
 
     private func decodingWithQueue() {
-        if currentState != 1 { sendState(.preparing) }
+        if currentState != .preparing { sendState(.preparing) }
 
         vFrame = av_frame_alloc()
         aFrame = av_frame_alloc()
@@ -461,7 +461,7 @@ import FFmpegCBridge
 
         readQueue.async { [weak self] in self?.readThread() }
 
-        if currentState != 2 { sendState(.readyToPlay) }
+        if currentState != .readyToPlay { sendState(.readyToPlay) }
 
         outerLoop: while !decodingStopped {
             queueCondition.lock()
@@ -472,7 +472,7 @@ import FFmpegCBridge
                 if !isPaused && packetQueue.isEmpty && eofReached {
                     queueCondition.unlock()
                     stopDecoding()
-                    if currentState != 6 { sendState(.playedToTheEnd) }
+                    if currentState != .playedToTheEnd { sendState(.playedToTheEnd) }
                     break outerLoop
                 }
 
@@ -481,7 +481,7 @@ import FFmpegCBridge
                     if isPlayingInternal {
                         isPlayingInternal = false
                         if player?.isPlaying == true { player?.stop() }
-                        if currentState != 5 { sendState(.paused) }
+                        if currentState != .paused { sendState(.paused) }
                     }
                     if isSeeking {
                         log("FFmpeg## readSeek")
@@ -533,8 +533,8 @@ import FFmpegCBridge
                 isPlayingInternal = true
                 if wasPaused { firstAudioFrameSeen = false }
                 if player != nil && player?.isPlaying != true { player?.play() }
-                if currentState != 4 { sendState(.bufferFinished) }
-                if currentState != 2 { sendState(.readyToPlay) }
+                if currentState != .bufferFinished { sendState(.bufferFinished) }
+                if currentState != .readyToPlay { sendState(.readyToPlay) }
             }
 
             // 큐에서 패킷 꺼내기
@@ -635,7 +635,7 @@ import FFmpegCBridge
 
     // 기존 단일 루프 방식: av_read_pause/av_read_play로 서버 제어
     private func decodingOriginal() {
-        if currentState != 1 { sendState(.preparing) }
+        if currentState != .preparing { sendState(.preparing) }
 
         vFrame = av_frame_alloc()
         aFrame = av_frame_alloc()
@@ -647,7 +647,7 @@ import FFmpegCBridge
         log("FFmpeg## Video Resolution: \(Int(outputFrameSize.width)) x \(Int(outputFrameSize.height))")
 
         while !decodingStopped, pFormatContext != nil {
-            if currentState != 2 { sendState(.readyToPlay) }
+            if currentState != .readyToPlay { sendState(.readyToPlay) }
 
             while !decodingStopped, let pkt = packet, readFrame(pkt) >= 0 {
                 DispatchQueue.main.async { [weak self] in
@@ -692,7 +692,7 @@ import FFmpegCBridge
 
                 if !isPlayingInternal {
                     _ = readPlay()
-                    if currentState != 2 { sendState(.readyToPlay) }
+                    if currentState != .readyToPlay { sendState(.readyToPlay) }
                     avcodec_flush_buffers(pVCtx)
                     frameStartPTS = -1
                 }
@@ -731,7 +731,7 @@ import FFmpegCBridge
         if ret == kFFmpegErrorEOF {
             log("FFmpeg## readFrame EOF")
             stopDecoding()
-            if currentState != 6 { sendState(.playedToTheEnd) }
+            if currentState != .playedToTheEnd { sendState(.playedToTheEnd) }
         }
         return ret
     }
@@ -740,16 +740,16 @@ import FFmpegCBridge
     private func readPlay() -> Int32 {
         log("FFmpeg## readPlay")
         isPlayingInternal = true
-        if currentState != 4 { sendState(.bufferFinished) }
+        if currentState != .bufferFinished { sendState(.bufferFinished) }
         guard sourceURL.hasPrefix("rtsp"), rtspPaused else { return 0 }
         rtspPaused = false
         let ret = av_read_play(pFormatContext)
         if ret < 0 {
             log("FFmpeg## av_read_play error \(ret)")
-            if currentState != 7 { sendState(.error) }
+            if currentState != .error { sendState(.error) }
         } else {
             log("FFmpeg## av_read_play: \(ret)")
-            if currentState != 4 { sendState(.bufferFinished) }
+            if currentState != .bufferFinished { sendState(.bufferFinished) }
         }
         return ret
     }
@@ -758,16 +758,16 @@ import FFmpegCBridge
     private func readPause() -> Int32 {
         log("FFmpeg## readPause")
         isPlayingInternal = false
-        if currentState != 5 { sendState(.paused) }
+        if currentState != .paused { sendState(.paused) }
         guard sourceURL.hasPrefix("rtsp"), !rtspPaused else { return 0 }
         rtspPaused = true
         let ret = av_read_pause(pFormatContext)
         if ret < 0 {
             log("FFmpeg## av_read_pause error \(ret)")
-            if currentState != 7 { sendState(.error) }
+            if currentState != .error { sendState(.error) }
         } else {
             log("FFmpeg## av_read_pause: \(ret)")
-            if currentState != 5 { sendState(.paused) }
+            if currentState != .paused { sendState(.paused) }
         }
         return ret
     }
@@ -776,7 +776,7 @@ import FFmpegCBridge
     private func readSeek(_ seconds: Double) -> Int32 {
         guard seconds >= 0, pFormatContext != nil else {
             log("FFmpeg## Invalid seek time or context is NULL")
-            if currentState != 7 { sendState(.error) }
+            if currentState != .error { sendState(.error) }
             return -1
         }
 
@@ -810,7 +810,7 @@ import FFmpegCBridge
                     }
                 } else {
                     log("FFmpeg## RTSP reconnect+seek failed: \(ret)")
-                    if currentState != 7 { sendState(.error) }
+                    if currentState != .error { sendState(.error) }
                     hasPendingSeek = false
                 }
                 return ret
@@ -857,7 +857,7 @@ import FFmpegCBridge
 
         if ret < 0 {
             log("FFmpeg## Seek failed")
-            if currentState != 7 { sendState(.error) }
+            if currentState != .error { sendState(.error) }
             hasPendingSeek = false
         } else {
             hasEverSeeked = true
@@ -1280,7 +1280,7 @@ import FFmpegCBridge
     }
 
     private func sendState(_ state: PlayerState) {
-        currentState = state.rawValue
+        currentState = state
         DispatchQueue.main.async { [weak self] in
             self?.delegate?.receivedState(state)
         }
