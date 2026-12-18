@@ -48,6 +48,8 @@ final class AudioRenderer {
             eng.connect(vsNode, to: eng.mainMixerNode, format: format)
             eng.prepare()
             do {
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                try AVAudioSession.sharedInstance().setActive(true)
                 try eng.start()
             } catch {
                 log("FFmpeg## AVAudioEngine start failed: \(error)")

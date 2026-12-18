@@ -30,7 +30,7 @@ import FFmpegCBridge
 
 @objc public final class FFmpegDecoder: NSObject {
 
-    private static let version = "1.1.2"
+    private static let version = "1.1.3"
 
     @objc public weak var delegate: (any DecoderDelegate)?
     /// 영상 회전 각도. 0(기본값), 90, 270만 유효.
